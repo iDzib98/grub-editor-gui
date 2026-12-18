@@ -95,15 +95,35 @@ def apply_theme(
         proc.wait()
         out = "".join(lines)
         ok = proc.returncode == 0
-        return ApplyResult(
-            ok=ok,
-            returncode=proc.returncode,
-            command=cmd,
-            output=out,
-            error=None if ok else f"El helper terminó con código {proc.returncode}.",
-        )
+        if ok:
+            return ApplyResult(ok=True, returncode=proc.returncode, command=cmd, output=out)
+
+        # Build a helpful error message. Keep the job file for manual retry.
+        detail = out.strip()
+        manual = f"sudo {python} {helper} {job_path}"
+        hint = ""
+        lowered = detail.lower()
+        if proc.returncode == 126 or "not authorized" in lowered or "permission denied" in lowered or "no authentication agent" in lowered or "dismissed" in lowered:
+            hint = (
+                "\n\nNo se pudo autorizar la acción mediante pkexec (¿no apareció el diálogo de contraseña?). "
+                "Comprueba que haya un agente de Polkit activo en tu sesión gráfica.\n"
+                f"Alternativa: ejecuta manualmente en una terminal:\n  {manual}\n"
+                f"(El archivo de trabajo se conservó en: {job_path})"
+            )
+        elif proc.returncode == 127:
+            hint = f"\n\nComando no encontrado. Prueba manualmente:\n  {manual}\n(Archivo de trabajo: {job_path})"
+        else:
+            hint = f"\n\nSi necesitas reintentar manualmente:\n  {manual}\n(Archivo de trabajo: {job_path})"
+
+        err = f"El helper terminó con código {proc.returncode}."
+        if detail:
+            err += f"\n\nSalida:\n{detail}"
+        err += hint
+        return ApplyResult(ok=False, returncode=proc.returncode, command=cmd, output=out, error=err)
     finally:
+        # Keep job file only on failure? We already returned on failure; this runs on success.
         try:
-            os.unlink(job_path)
+            if 'ok' in locals() and ok:
+                os.unlink(job_path)
         except Exception:
             pass
