@@ -47,6 +47,27 @@ def _set_source(cr, color, alpha_mult=1.0):
     cr.set_source_rgba(r, g, b, a * alpha_mult)
 
 
+GRUB_TEXT_SAMPLES = {
+    "@TIMEOUT_NOTIFICATION_LONG@": "El sistema arrancará en 5 segundos",
+    "@TIMEOUT_NOTIFICATION_MIDDLE@": "Arranque en 5 segundos",
+    "@TIMEOUT_NOTIFICATION_SHORT@": "5s",
+    "@KEYMAP_LONG@": "Pulsa `e` para editar las opciones de arranque",
+    "@KEYMAP_MIDDLE@": "Pulsa `e` para editar",
+    "@KEYMAP_SHORT@": "`e`: editar",
+}
+
+
+def _sample_text(text: str) -> str:
+    if not text:
+        return text
+    out = text
+    for k, v in GRUB_TEXT_SAMPLES.items():
+        out = out.replace(k, v)
+    # Replace %d with sample
+    out = out.replace("%d", "5")
+    return out
+
+
 class PreviewCanvas(Gtk.DrawingArea):
     def __init__(self):
         super().__init__()
@@ -199,7 +220,7 @@ class PreviewCanvas(Gtk.DrawingArea):
         PangoCairo.show_layout(cr, layout)
 
     def _draw_label(self, cr, props, rect: Rect):
-        text = props.get("text", "")
+        text = _sample_text(props.get("text", ""))
         color = _parse_color(props.get("color"), (1, 1, 1, 1))
         font = props.get("font")
         align = props.get("align", "left")
@@ -264,7 +285,7 @@ class PreviewCanvas(Gtk.DrawingArea):
     def _draw_progress_bar(self, cr, props, rect: Rect):
         color = _parse_color(props.get("color"), (0.5, 0.5, 0.5, 1))
         text_color = _parse_color(props.get("text_color"), (1, 1, 1, 1))
-        text = props.get("text", "")
+        text = _sample_text(props.get("text", ""))
         # bar background
         cr.set_source_rgba(color[0], color[1], color[2], 0.25)
         cr.rectangle(rect.x, rect.y, rect.w, rect.h)

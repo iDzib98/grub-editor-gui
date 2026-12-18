@@ -300,6 +300,70 @@ class BoolField(Gtk.CheckButton):
         self.set_active(v in {"true", "1", "yes", "y"})
 
 
+GRUB_TEXT_VARS = [
+    ("@TIMEOUT_NOTIFICATION_LONG@", "Cuenta regresiva larga", "Ej: El sistema arrancará en %d segundos"),
+    ("@TIMEOUT_NOTIFICATION_MIDDLE@", "Cuenta regresiva media", "Ej: Arranque en %d segundos"),
+    ("@TIMEOUT_NOTIFICATION_SHORT@", "Cuenta regresiva corta", "Ej: %ds"),
+    ("@KEYMAP_LONG@", "Aviso largo de teclado", "Ej: Pulsa `e` para editar las opciones de arranque"),
+    ("@KEYMAP_MIDDLE@", "Aviso medio de teclado", "Ej: Pulsa `e` para editar"),
+    ("@KEYMAP_SHORT@", "Aviso corto de teclado", "Ej: `e`: editar"),
+]
+
+
+class TextVarField(Gtk.Box):
+    """Entry with a button to insert GRUB text variables."""
+
+    def __init__(self, tooltip: str = "", on_changed=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self._on_changed = on_changed
+        self._loading = False
+        self.entry = Gtk.Entry()
+        self.entry.set_hexpand(True)
+        self.entry.set_placeholder_text(tooltip)
+        self.entry.set_tooltip_text(tooltip)
+        self.entry.connect("changed", self._on_entry_changed)
+        self.pack_start(self.entry, True, True, 0)
+
+        btn = Gtk.MenuButton(label="@ Var")
+        btn.set_tooltip_text("Insertar variable de texto GRUB")
+        menu = Gtk.Menu()
+        for var, desc, example in GRUB_TEXT_VARS:
+            item = Gtk.MenuItem(label=f"{var}  —  {desc}")
+            item.set_tooltip_text(example)
+            item.connect("activate", self._on_insert, var)
+            menu.append(item)
+        menu.show_all()
+        btn.set_popup(menu)
+        self.pack_start(btn, False, False, 0)
+        self.show_all()
+
+    def _on_entry_changed(self, *_):
+        if self._loading:
+            return
+        if self._on_changed:
+            self._on_changed()
+
+    def _on_insert(self, _item, var: str):
+        pos = self.entry.get_position()
+        text = self.entry.get_text()
+        new = text[:pos] + var + text[pos:]
+        self.entry.set_text(new)
+        self.entry.set_position(pos + len(var))
+        self.entry.grab_focus()
+        if self._on_changed:
+            self._on_changed()
+
+    def get_value(self) -> str:
+        return self.entry.get_text().strip()
+
+    def set_value(self, value: str) -> None:
+        self._loading = True
+        try:
+            self.entry.set_text(value or "")
+        finally:
+            self._loading = False
+
+
 class ChoiceField(Gtk.ComboBoxText):
     def __init__(self, choices: list[str], tooltip: str = "", on_changed=None):
         super().__init__()
@@ -359,7 +423,7 @@ GLOBAL_FIELDS_ADV = [
 COMPONENT_SCHEMAS: dict[str, dict[str, list[tuple]]] = {
     "label": {
         "basic": [
-            ("text", "text", "text", "Texto a mostrar"),
+            ("text", "text", "grubtext", "Texto a mostrar"),
             ("font", "font", "font", "Fuente"),
             ("color", "color", "color", "Color"),
             ("left", "left", "text", "Posición X (px, %, o expresión)"),
@@ -416,7 +480,7 @@ COMPONENT_SCHEMAS: dict[str, dict[str, list[tuple]]] = {
     "progress_bar": {
         "basic": [
             ("id", "id", "text", "ID (ej. __timeout__)"),
-            ("text", "text", "text", "Texto"),
+            ("text", "text", "grubtext", "Texto"),
             ("left", "left", "text", "Posición X"),
             ("top", "top", "text", "Posición Y"),
             ("width", "width", "text", "Ancho"),
@@ -551,13 +615,13 @@ class ThemeEditor(Gtk.Box):
         elem_label.set_xalign(0)
         visual_outer.pack_start(elem_label, False, False, 2)
 
-        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        paned.set_position(280)
-        visual_outer.pack_start(paned, True, True, 0)
+        self._main_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self._main_paned.set_position(280)
+        visual_outer.pack_start(self._main_paned, True, True, 0)
 
         # Left: element list
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        paned.pack1(left, resize=False, shrink=False)
+        self._main_paned.pack1(left, resize=False, shrink=False)
 
         self.elem_store = Gtk.ListStore(int, str, str)  # abs_index, kind, label
         self.elem_tree = Gtk.TreeView(model=self.elem_store)
@@ -586,21 +650,21 @@ class ThemeEditor(Gtk.Box):
             btns2.pack_start(b, True, True, 0)
 
         # Right: detail + preview
-        right_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        right_paned.set_position(320)
-        paned.pack2(right_paned, resize=True, shrink=False)
+        self._right_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self._right_paned.set_position(320)
+        self._main_paned.pack2(self._right_paned, resize=True, shrink=False)
 
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        right_paned.pack1(right, resize=True, shrink=False)
+        self._detail_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._right_paned.pack1(self._detail_container, resize=True, shrink=False)
 
         self.detail_header = Gtk.Label(label="Selecciona un elemento")
         self.detail_header.set_xalign(0)
         self.detail_header.set_markup("<b>Selecciona un elemento</b>")
-        right.pack_start(self.detail_header, False, False, 0)
+        self._detail_container.pack_start(self.detail_header, False, False, 0)
 
         detail_scroll = Gtk.ScrolledWindow()
         detail_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        right.pack_start(detail_scroll, True, True, 0)
+        self._detail_container.pack_start(detail_scroll, True, True, 0)
         self.detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.detail_box.set_border_width(6)
         detail_scroll.add(self.detail_box)
@@ -612,10 +676,10 @@ class ThemeEditor(Gtk.Box):
         self.detail_box.pack_start(self._detail_placeholder, False, False, 0)
 
         # Preview panel
-        preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        right_paned.pack2(preview_box, resize=True, shrink=False)
+        self.preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._right_paned.pack2(self.preview_box, resize=True, shrink=False)
         preview_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        preview_box.pack_start(preview_header, False, False, 0)
+        self.preview_box.pack_start(preview_header, False, False, 0)
         pl = Gtk.Label()
         pl.set_markup("<b>Vista previa aproximada</b>")
         pl.set_xalign(0)
@@ -628,9 +692,20 @@ class ThemeEditor(Gtk.Box):
         self._preview_res_combo.connect("changed", self._on_preview_res_changed)
         preview_header.pack_start(self._preview_res_combo, False, False, 0)
 
+        preview_header.pack_start(Gtk.Label(label="Ubicación:"), False, False, 6)
+        self._preview_mode_combo = Gtk.ComboBoxText()
+        for m in ["Abajo", "Derecha", "Ventana separada"]:
+            self._preview_mode_combo.append_text(m)
+        self._preview_mode_combo.set_active(0)
+        self._preview_mode_combo.connect("changed", self._on_preview_mode_changed)
+        preview_header.pack_start(self._preview_mode_combo, False, False, 0)
+
         from .preview_canvas import PreviewCanvas
         self.preview_canvas = PreviewCanvas()
-        preview_box.pack_start(self.preview_canvas, True, True, 0)
+        self.preview_box.pack_start(self.preview_canvas, True, True, 0)
+        self._preview_window = None
+        self._preview_mode = "Abajo"
+        self._dock_parent = self._right_paned  # where preview_box is docked currently
 
         # Text tab
         text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -678,6 +753,32 @@ class ThemeEditor(Gtk.Box):
         self._global_kv = KeyValueEditor(on_changed=self._on_visual_changed)
         extra_exp.add(self._global_kv)
 
+        # Text variables reference
+        vars_exp = Gtk.Expander(label="Variables de texto GRUB (referencia)")
+        vars_exp.set_expanded(False)
+        parent.pack_start(vars_exp, False, False, 2)
+        vars_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vars_box.set_margin_start(8)
+        vars_box.set_margin_top(4)
+        for var, desc, example in GRUB_TEXT_VARS:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name = Gtk.Label()
+            name.set_markup(f"<tt>{_escape_markup(var)}</tt>")
+            name.set_xalign(0)
+            name.set_size_request(260, -1)
+            row.pack_start(name, False, False, 0)
+            d = Gtk.Label(label=desc)
+            d.set_xalign(0)
+            d.get_style_context().add_class("dim-label")
+            row.pack_start(d, False, False, 0)
+            vars_box.pack_start(row, False, False, 0)
+        note = Gtk.Label(label="GRUB reemplaza %d por los segundos restantes. La disponibilidad depende del sistema.")
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("dim-label")
+        vars_box.pack_start(note, False, False, 2)
+        vars_exp.add(vars_box)
+
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         parent.pack_start(btn_box, False, False, 2)
         b_apply = Gtk.Button(label="Aplicar globales al texto")
@@ -713,6 +814,8 @@ class ThemeEditor(Gtk.Box):
             return BoolField(label=tooltip, on_changed=self._on_visual_changed)
         if kind == "choice":
             return ChoiceField(extra or [], tooltip=tooltip, on_changed=self._on_visual_changed)
+        if kind == "grubtext":
+            return TextVarField(tooltip=tooltip, on_changed=self._on_visual_changed)
         # text
         e = Gtk.Entry()
         e.set_placeholder_text(tooltip)
@@ -1182,3 +1285,145 @@ class ThemeEditor(Gtk.Box):
         self._select_abs_index(abs_index + direction)
         if self.on_changed:
             self.on_changed()
+
+    def _on_preview_mode_changed(self, combo):
+        mode = combo.get_active_text() or "Abajo"
+        self._set_preview_mode(mode)
+
+    def _detach_preview(self):
+        parent = self.preview_box.get_parent()
+        if parent:
+            parent.remove(self.preview_box)
+
+    def _detach_detail(self):
+        parent = self._detail_container.get_parent()
+        if parent:
+            parent.remove(self._detail_container)
+
+    def _set_preview_mode(self, mode: str):
+        if mode == self._preview_mode:
+            # still ensure sync
+            return
+        # Always normalize to bottom layout first (simplifies transitions)
+        self._normalize_to_bottom_base()
+        self._preview_mode = mode
+
+        if mode == "Ventana separada":
+            # remove preview from dock
+            self._detach_preview()
+            if self._preview_window is None:
+                win = Gtk.Window(title="Vista previa — GRUB Theme Editor")
+                win.set_default_size(960, 600)
+                win.connect("delete-event", self._on_preview_window_close)
+                self._preview_window = win
+            # avoid "already has parent" issues
+            if self.preview_box.get_parent() is None:
+                self._preview_window.add(self.preview_box)
+            self._preview_window.show_all()
+            self._preview_window.present()
+            # detail stays in right_paned (bottom base already set)
+            self._right_paned.show_all()
+            return
+
+        # close/hide window
+        if self._preview_window is not None:
+            try:
+                if self.preview_box.get_parent() == self._preview_window:
+                    self._preview_window.remove(self.preview_box)
+            except Exception:
+                pass
+            self._preview_window.hide()
+
+        if mode == "Derecha":
+            # detail goes left, preview goes right in a horizontal paned inside right_paned
+            self._detach_detail()
+            self._detach_preview()
+            # clear right_paned
+            for child in list(self._right_paned.get_children()):
+                self._right_paned.remove(child)
+            hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            hpaned.set_position(480)
+            hpaned.pack1(self._detail_container, resize=True, shrink=False)
+            hpaned.pack2(self.preview_box, resize=True, shrink=False)
+            self._right_paned.pack1(hpaned, resize=True, shrink=False)
+            hpaned.show_all()
+            self._right_paned.show_all()
+            return
+
+        # Abajo (default)
+        self._restore_bottom_layout()
+
+    def _normalize_to_bottom_base(self):
+        # Ensure preview is not in external window and detail/preview are back in right_paned vertical split
+        if self._preview_window is not None:
+            try:
+                if self.preview_box.get_parent() == self._preview_window:
+                    self._preview_window.remove(self.preview_box)
+            except Exception:
+                pass
+            self._preview_window.hide()
+        self._restore_bottom_layout()
+
+    def _restore_bottom_layout(self):
+        # Remove everything from right_paned and rebuild vertical layout
+        for child in list(self._right_paned.get_children()):
+            self._right_paned.remove(child)
+        parent = self._detail_container.get_parent()
+        if parent is not None and parent != self._right_paned:
+            parent.remove(self._detail_container)
+        parent = self.preview_box.get_parent()
+        if parent is not None and parent != self._right_paned:
+            parent.remove(self.preview_box)
+
+        if self._detail_container.get_parent() is None:
+            self._right_paned.pack1(self._detail_container, resize=True, shrink=False)
+        if self.preview_box.get_parent() is None:
+            self._right_paned.pack2(self.preview_box, resize=True, shrink=False)
+        self._detail_container.show_all()
+        self.preview_box.show_all()
+        self._right_paned.show_all()
+
+    def _ensure_detail_in_right_paned(self):
+        parent = self._detail_container.get_parent()
+        if parent == self._right_paned:
+            return
+        if parent is not None:
+            parent.remove(self._detail_container)
+
+    def _restore_bottom_layout(self):
+        # Remove everything from right_paned and rebuild vertical layout
+        for child in list(self._right_paned.get_children()):
+            # detach but keep detail_container and preview_box references safe
+            self._right_paned.remove(child)
+        # if detail_container is inside some other paned, detach
+        parent = self._detail_container.get_parent()
+        if parent is not None and parent != self._right_paned:
+            parent.remove(self._detail_container)
+        parent = self.preview_box.get_parent()
+        if parent is not None and parent != self._right_paned:
+            parent.remove(self.preview_box)
+
+        self._right_paned.pack1(self._detail_container, resize=True, shrink=False)
+        self._right_paned.pack2(self.preview_box, resize=True, shrink=False)
+        self._detail_container.show_all()
+        self.preview_box.show_all()
+        self._right_paned.show_all()
+
+    def _on_preview_window_close(self, _win, _event):
+        # Re-dock to bottom
+        if self._preview_window is not None:
+            try:
+                if self.preview_box.get_parent() == self._preview_window:
+                    self._preview_window.remove(self.preview_box)
+            except Exception:
+                pass
+            self._preview_window.hide()
+        self._preview_mode = "Abajo"
+        # sync combo without recursion
+        if hasattr(self, '_preview_mode_combo'):
+            self._preview_mode_combo.handler_block_by_func(self._on_preview_mode_changed)
+            # set active 0 (Abajo)
+            self._preview_mode_combo.set_active(0)
+            self._preview_mode_combo.handler_unblock_by_func(self._on_preview_mode_changed)
+        self._restore_bottom_layout()
+        return True  # prevent destroy, just hide
