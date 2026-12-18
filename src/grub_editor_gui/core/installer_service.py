@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from .system import which
+
+
+@dataclass
+class ApplyResult:
+    ok: bool
+    returncode: int | None
+    command: list[str]
+    output: str
+    error: str | None = None
+
+
+def _helper_path() -> Path:
+    return Path(__file__).resolve().parent / "privileged_helper.py"
+
+
+def build_apply_job(
+    source_dir: str | Path,
+    theme_name: str,
+    *,
+    target_root: str = "/boot/grub/themes",
+    default_grub: str = "/etc/default/grub",
+    backup_dir: str = "/var/backups/grub-editor-gui",
+    run_update_grub: bool = True,
+) -> dict:
+    return {
+        "source_dir": str(Path(source_dir).resolve()),
+        "theme_name": theme_name,
+        "target_root": target_root,
+        "default_grub": default_grub,
+        "backup_dir": backup_dir,
+        "run_update_grub": run_update_grub,
+    }
+
+
+def can_use_pkexec() -> bool:
+    return which("pkexec") is not None
+
+
+def apply_theme(
+    source_dir: str | Path,
+    theme_name: str,
+    *,
+    run_update_grub: bool = True,
+    on_line: Callable[[str], None] | None = None,
+) -> ApplyResult:
+    """Apply a theme using the privileged helper via pkexec.
+
+    Runs synchronously; call from a background thread.
+    """
+    helper = _helper_path()
+    if not helper.exists():
+        return ApplyResult(False, None, [], "", f"No se encontró el helper privilegiado: {helper}")
+    if not can_use_pkexec():
+        return ApplyResult(False, None, [], "", "No se encontró 'pkexec'. Instala polkit/pkexec.")
+
+    job = build_apply_job(source_dir, theme_name, run_update_grub=run_update_grub)
+
+    # Write job to a temp file readable by root.
+    fd, job_path = tempfile.mkstemp(prefix="grub-theme-job-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(job, f)
+        os.chmod(job_path, 0o644)
+
+        python = which("python3") or "/usr/bin/python3"
+        cmd = ["pkexec", python, str(helper), job_path]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except Exception as e:
+            return ApplyResult(False, None, cmd, "", str(e))
+
+        lines: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            if on_line:
+                on_line(line)
+        proc.wait()
+        out = "".join(lines)
+        ok = proc.returncode == 0
+        return ApplyResult(
+            ok=ok,
+            returncode=proc.returncode,
+            command=cmd,
+            output=out,
+            error=None if ok else f"El helper terminó con código {proc.returncode}.",
+        )
+    finally:
+        try:
+            os.unlink(job_path)
+        except Exception:
+            pass

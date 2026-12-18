@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grub-editor-gui"
+version = "0.1.0"
+description = "Editor gráfico de temas GRUB2 con vista previa real"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "GPL-3.0-or-later"}
+authors = [{name = "grub-editor-gui contributors"}]
+dependencies = []
+
+[project.scripts]
+grub-editor-gui = "grub_editor_gui.__main__:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+grub_editor_gui = ["templates/default_theme/*"]

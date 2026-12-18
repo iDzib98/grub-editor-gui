@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GRUB Theme Editor
+Comment=Edit and preview GRUB2 themes
+Exec=grub-editor-gui
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=System;Settings;
+Keywords=grub;boot;theme;
