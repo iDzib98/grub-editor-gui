@@ -585,9 +585,13 @@ class ThemeEditor(Gtk.Box):
             b.connect("clicked", cb)
             btns2.pack_start(b, True, True, 0)
 
-        # Right: detail
+        # Right: detail + preview
+        right_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        right_paned.set_position(320)
+        paned.pack2(right_paned, resize=True, shrink=False)
+
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        paned.pack2(right, resize=True, shrink=False)
+        right_paned.pack1(right, resize=True, shrink=False)
 
         self.detail_header = Gtk.Label(label="Selecciona un elemento")
         self.detail_header.set_xalign(0)
@@ -606,6 +610,27 @@ class ThemeEditor(Gtk.Box):
         self._detail_placeholder.set_xalign(0)
         self._detail_placeholder.get_style_context().add_class("dim-label")
         self.detail_box.pack_start(self._detail_placeholder, False, False, 0)
+
+        # Preview panel
+        preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        right_paned.pack2(preview_box, resize=True, shrink=False)
+        preview_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preview_box.pack_start(preview_header, False, False, 0)
+        pl = Gtk.Label()
+        pl.set_markup("<b>Vista previa aproximada</b>")
+        pl.set_xalign(0)
+        preview_header.pack_start(pl, False, False, 0)
+        preview_header.pack_start(Gtk.Label(label="Resolución:"), False, False, 4)
+        self._preview_res_combo = Gtk.ComboBoxText()
+        for r in ["1920x1080", "1366x768", "1280x720", "1024x768", "800x600"]:
+            self._preview_res_combo.append_text(r)
+        self._preview_res_combo.set_active(0)
+        self._preview_res_combo.connect("changed", self._on_preview_res_changed)
+        preview_header.pack_start(self._preview_res_combo, False, False, 0)
+
+        from .preview_canvas import PreviewCanvas
+        self.preview_canvas = PreviewCanvas()
+        preview_box.pack_start(self.preview_canvas, True, True, 0)
 
         # Text tab
         text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -716,6 +741,7 @@ class ThemeEditor(Gtk.Box):
     def _on_buffer_changed(self, _buf):
         if self._loading:
             return
+        self._update_preview()
         if self.on_changed:
             self.on_changed()
 
@@ -736,6 +762,20 @@ class ThemeEditor(Gtk.Box):
         if page_num == 0:
             self.refresh_visual_from_text()
 
+    def _on_preview_res_changed(self, combo):
+        text = combo.get_active_text() or "1920x1080"
+        try:
+            w, h = text.lower().split("x")
+            self.preview_canvas.set_resolution(int(w), int(h))
+        except Exception:
+            pass
+
+    def _update_preview(self) -> None:
+        if not hasattr(self, 'preview_canvas'):
+            return
+        self.preview_canvas.set_theme(self.theme_dir, self.get_text())
+        self.preview_canvas.set_selected(self._selected_abs_index)
+
     # ---------- Public API ----------
     def set_theme_dir(self, theme_dir: Path | None) -> None:
         self.theme_dir = Path(theme_dir) if theme_dir else None
@@ -744,6 +784,7 @@ class ThemeEditor(Gtk.Box):
             for field in store.values():
                 if isinstance(field, ImageField):
                     field._update_preview()
+        self._update_preview()
 
     def _refresh_font_choices(self) -> None:
         choices = _discover_fonts(self.theme_dir)
@@ -768,6 +809,7 @@ class ThemeEditor(Gtk.Box):
     def refresh_visual_from_text(self) -> None:
         self._reload_globals_from_text()
         self._reload_element_list(preserve_selection=True)
+        self._update_preview()
 
     def apply_visual_to_text(self) -> None:
         # Apply globals and current selected component
@@ -783,6 +825,7 @@ class ThemeEditor(Gtk.Box):
         # Refresh from the resulting text
         self._reload_globals_from_text()
         self._reload_element_list(preserve_selection=True)
+        self._update_preview()
         if text != old and self.on_changed:
             self.on_changed()
 
@@ -846,12 +889,21 @@ class ThemeEditor(Gtk.Box):
             self._loading = False
         # restore selection
         if prev is not None:
-            self._select_abs_index(prev)
+            if not self._select_abs_index(prev):
+                it = self.elem_store.get_iter_first()
+                if it:
+                    self.elem_tree.get_selection().select_iter(it)
+                else:
+                    self._selected_abs_index = None
+                    self._build_detail_for_selected()
         else:
-            # select first if any
             it = self.elem_store.get_iter_first()
             if it:
                 self.elem_tree.get_selection().select_iter(it)
+            else:
+                self._selected_abs_index = None
+                self._build_detail_for_selected()
+        self._update_preview()
 
     def _select_abs_index(self, abs_index: int) -> bool:
         it = self.elem_store.get_iter_first()
@@ -872,8 +924,6 @@ class ThemeEditor(Gtk.Box):
     def _on_element_selected(self, _selection) -> None:
         if self._loading:
             return
-        # Apply previous detail to text before switching? safer to avoid losing edits.
-        # But avoid loops; do a lightweight apply of current detail.
         new_abs = self._get_selected_abs_index()
         if new_abs == self._selected_abs_index:
             return
@@ -882,6 +932,7 @@ class ThemeEditor(Gtk.Box):
             self._apply_current_detail_to_buffer()
         self._selected_abs_index = new_abs
         self._build_detail_for_selected()
+        self._update_preview()
 
     def _apply_current_detail_to_buffer(self) -> None:
         if self._selected_abs_index is None:
@@ -895,6 +946,7 @@ class ThemeEditor(Gtk.Box):
                 self.buffer.set_text(new_text)
             finally:
                 self._loading = False
+            self._update_preview()
             if self.on_changed:
                 self.on_changed()
 
