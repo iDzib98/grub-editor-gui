@@ -11,6 +11,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, Gdk  # noqa: E402
 
 from ..core import theme_model
+from ..core import grub_config
 from ..core.preview_service import PreviewService
 from ..core.installer_service import apply_theme
 from ..core.system import detect_system
@@ -105,6 +106,11 @@ class MainWindow(Gtk.ApplicationWindow):
         btn_open.connect("clicked", lambda *_: self.action_open())
         toolbar.pack_start(btn_open, False, False, 0)
 
+        btn_system = Gtk.Button(label="Tema del sistema")
+        btn_system.set_tooltip_text("Abre el tema configurado actualmente en /etc/default/grub (GRUB_THEME)")
+        btn_system.connect("clicked", lambda *_: self.action_open_system_theme())
+        toolbar.pack_start(btn_system, False, False, 0)
+
         btn_new = Gtk.Button(label="Nuevo desde plantilla…")
         btn_new.connect("clicked", lambda *_: self.action_new_from_template())
         toolbar.pack_start(btn_new, False, False, 0)
@@ -112,6 +118,10 @@ class MainWindow(Gtk.ApplicationWindow):
         btn_save = Gtk.Button(label="Guardar")
         btn_save.connect("clicked", lambda *_: self.action_save())
         toolbar.pack_start(btn_save, False, False, 0)
+
+        btn_save_as = Gtk.Button(label="Guardar como…")
+        btn_save_as.connect("clicked", lambda *_: self.action_save_as())
+        toolbar.pack_start(btn_save_as, False, False, 0)
 
         btn_reload = Gtk.Button(label="Recargar")
         btn_reload.connect("clicked", lambda *_: self.action_reload())
@@ -154,7 +164,11 @@ class MainWindow(Gtk.ApplicationWindow):
         parts.append("preview: sí" if info.has_grub2_theme_preview else "preview: NO (grub2-theme-preview)")
         parts.append("update-grub: sí" if info.update_grub_cmd else "update-grub: NO")
         parts.append("pkexec: sí" if info.has_pkexec else "pkexec: NO")
-        self._set_status("Sistema: " + " | ".join(parts))
+        msg = "Sistema: " + " | ".join(parts)
+        theme_dir = grub_config.get_system_theme_dir()
+        if theme_dir:
+            msg += f"  ||  Tema del sistema: {theme_dir.name} ({theme_dir})"
+        self._set_status(msg)
 
     # ---------- File list ----------
     def _refresh_file_list(self) -> None:
@@ -237,6 +251,118 @@ class MainWindow(Gtk.ApplicationWindow):
             return
         self.load_theme_dir(Path(folder))
 
+    def action_open_system_theme(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+        theme_dir = grub_config.get_system_theme_dir()
+        if not theme_dir:
+            show_error(
+                self,
+                "No se encontró tema del sistema",
+                "No se encontró GRUB_THEME configurado en /etc/default/grub, o la ruta no es válida.",
+            )
+            return
+        if not theme_dir.exists():
+            show_error(self, "Tema no encontrado", f"La ruta configurada no existe:\n{theme_dir}")
+            return
+
+        # If not writable, offer to create a working copy.
+        can_write = os.access(theme_dir, os.W_OK) and os.access(theme_dir / "theme.txt", os.W_OK | os.F_OK) if (theme_dir / "theme.txt").exists() else os.access(theme_dir, os.W_OK)
+        if not can_write:
+            dlg = Gtk.MessageDialog(
+                transient_for=self,
+                flags=0,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.NONE,
+                text="El tema del sistema está en una ubicación protegida",
+            )
+            dlg.format_secondary_text(
+                f"Tema detectado:\n{theme_dir}\n\n"
+                "No tienes permisos de escritura en /boot. Puedes crear una copia de trabajo "
+                "en tu carpeta personal para editarla y luego aplicarla al sistema."
+            )
+            dlg.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Abrir solo lectura", Gtk.ResponseType.NO)
+            dlg.add_button("Crear copia de trabajo", Gtk.ResponseType.YES)
+            dlg.set_default_response(Gtk.ResponseType.YES)
+            resp = dlg.run()
+            dlg.destroy()
+            if resp == Gtk.ResponseType.CANCEL or resp == Gtk.ResponseType.DELETE_EVENT:
+                return
+            if resp == Gtk.ResponseType.YES:
+                self._copy_system_theme_to_workspace(theme_dir)
+                return
+            # NO = open read-only
+
+        self.load_theme_dir(theme_dir)
+        if not os.access(theme_dir, os.W_OK):
+            self._set_status(f"Tema del sistema cargado (solo lectura): {theme_dir}")
+
+    def _copy_system_theme_to_workspace(self, source_dir: Path) -> None:
+        base = Path.home() / "grub-themes"
+        suggested = base / source_dir.name
+        name = self._prompt_text(
+            "Copia de trabajo",
+            f"Se copiará el tema a una carpeta editable.\nCarpeta destino (se creará):",
+            str(suggested),
+        )
+        if not name:
+            return
+        dest = Path(name).expanduser()
+        if dest.exists():
+            show_error(self, "Ya existe", f"La carpeta ya existe:\n{dest}")
+            return
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source_dir, dest)
+        except Exception as e:
+            show_error(self, "No se pudo copiar el tema", str(e))
+            return
+        self.load_theme_dir(dest)
+        self._set_status(f"Copia de trabajo creada: {dest}")
+
+    def action_save_as(self) -> None:
+        if not self.current_dir and not self.editor.get_text().strip():
+            show_error(self, "Sin tema", "No hay nada que guardar.")
+            return
+        self._sync_visual_if_needed()
+        chooser = Gtk.FileChooserDialog(
+            title="Guardar tema como (carpeta destino)",
+            parent=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        chooser.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        chooser.set_current_folder(str(Path.home()))
+        resp = chooser.run()
+        folder = chooser.get_filename()
+        chooser.destroy()
+        if resp != Gtk.ResponseType.OK or not folder:
+            return
+        name = self._prompt_text("Nombre de la carpeta del tema", "Nombre:", (self.current_dir.name if self.current_dir else "mi-tema-grub"))
+        if not name:
+            return
+        name = name.strip()
+        if "/" in name or name in {".", ".."}:
+            show_error(self, "Nombre inválido", "El nombre no puede contener '/'.")
+            return
+        dest = Path(folder) / name
+        if dest.exists():
+            show_error(self, "Ya existe", f"La carpeta ya existe:\n{dest}")
+            return
+        try:
+            # If we have a current dir, copy it entirely (to keep assets), then overwrite theme.txt.
+            if self.current_dir and self.current_dir.exists():
+                shutil.copytree(self.current_dir, dest)
+            else:
+                dest.mkdir(parents=True, exist_ok=True)
+            text = self.editor.get_text()
+            theme_model.save_theme_text(dest, text)
+        except Exception as e:
+            show_error(self, "No se pudo guardar", str(e))
+            return
+        self.load_theme_dir(dest)
+        self._set_status(f"Tema guardado como: {dest}")
+
     def action_new_from_template(self) -> None:
         if not self._confirm_discard_if_dirty():
             return
@@ -306,6 +432,7 @@ class MainWindow(Gtk.ApplicationWindow):
             # Offer to create an empty theme.txt
             text = "# theme.txt\n"
             self._set_status(f"Aviso: no existía theme.txt en {directory}. Se creará al guardar.")
+        self.editor.set_theme_dir(directory)
         self.editor.set_text(text)
         self._saved_text = self.editor.get_text()
         self._dirty = False
@@ -314,11 +441,21 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_title()
         if model.parse_errors:
             self.preview_panel.append_log("[Carga] Avisos:\n" + "\n".join(f"- {e}" for e in model.parse_errors) + "\n")
-        self._set_status(f"Tema cargado: {directory}")
+        writable = os.access(directory, os.W_OK)
+        suffix = "" if writable else " (solo lectura: usa 'Guardar como…')"
+        self._set_status(f"Tema cargado: {directory}{suffix}")
 
     def action_save(self) -> bool:
         if not self.current_dir:
             show_error(self, "Sin tema", "Abre o crea un tema primero.")
+            return False
+        if not os.access(self.current_dir, os.W_OK):
+            show_error(
+                self,
+                "Sin permisos de escritura",
+                f"No se puede guardar en:\n{self.current_dir}\n\n"
+                "Usa \"Guardar como…\" para crear una copia de trabajo en tu carpeta personal.",
+            )
             return False
         self._sync_visual_if_needed()
         text = self.editor.get_text()

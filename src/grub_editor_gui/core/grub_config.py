@@ -66,3 +66,32 @@ def backup_file(path: Path, backup_dir: Path | None = None) -> Path:
 
 def ensure_grub_theme(content: str, theme_txt_path: str) -> str:
     return set_value(content, GRUB_THEME_KEY, theme_txt_path)
+
+
+def get_system_theme_path(default_grub: Path = GRUB_DEFAULT_PATH) -> Path | None:
+    """Return the currently configured GRUB_THEME theme.txt path, if any."""
+    try:
+        content = read_config(default_grub)
+    except Exception:
+        return None
+    value = get_value(content, GRUB_THEME_KEY)
+    if not value:
+        return None
+    p = Path(value)
+    if not p.is_absolute():
+        # Rare, but resolve relative to /boot/grub.
+        p = Path("/boot/grub") / p
+    return p
+
+
+def get_system_theme_dir(default_grub: Path = GRUB_DEFAULT_PATH) -> Path | None:
+    p = get_system_theme_path(default_grub)
+    if p is None:
+        return None
+    # Usually points to .../theme.txt
+    if p.name == "theme.txt":
+        return p.parent
+    # If it points to a dir, accept it.
+    if p.is_dir():
+        return p
+    return p.parent
