@@ -355,3 +355,257 @@ def resolve_theme_asset(theme_dir: Path, value: str | None) -> Path | None:
     if p.is_absolute():
         return p
     return (theme_dir / p).resolve()
+
+# ---------- Block surgery helpers (for UI) ----------
+
+@dataclass
+class ComponentRef:
+    kind: str
+    index: int          # index among same-kind components
+    abs_index: int      # index among all top-level components
+    start: int          # start line (0-based)
+    end: int            # end line (0-based, inclusive)
+    properties: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        props = {k: _strip_quotes(v) for k, v in self.properties}
+        if self.kind == "label":
+            text = props.get("text", "")
+            if text:
+                short = text if len(text) <= 28 else text[:27] + "…"
+                return f'label: "{short}"'
+            return "label"
+        if self.kind == "image":
+            return f"image: {props.get('file', '(sin archivo)')}"
+        if self.kind == "boot_menu":
+            return "boot_menu"
+        if self.kind == "progress_bar":
+            ident = props.get("id", "")
+            return f"progress_bar: {ident}" if ident else "progress_bar"
+        return self.kind
+
+
+def _find_block_ranges(text: str) -> list[ComponentRef]:
+    """Return top-level component block ranges in order."""
+    lines = text.splitlines()
+    refs: list[ComponentRef] = []
+    kind_counts: dict[str, int] = {}
+    i = 0
+    abs_index = 0
+    while i < len(lines):
+        line = lines[i]
+        m_inline = _inline_block_re.match(line)
+        m_block = _block_open_re.match(line)
+        if m_inline:
+            kind = m_inline.group(1)
+            idx = kind_counts.get(kind, 0)
+            kind_counts[kind] = idx + 1
+            refs.append(ComponentRef(kind=kind, index=idx, abs_index=abs_index, start=i, end=i, properties=[]))
+            abs_index += 1
+            i += 1
+            continue
+        if m_block:
+            kind = m_block.group(1)
+            start = i
+            depth = 0
+            props: list[tuple[str, str]] = []
+            # scan block
+            j = i
+            while j < len(lines):
+                inner = lines[j]
+                opens = inner.count("{")
+                closes = inner.count("}")
+                if depth == 1:
+                    m_prop = _prop_re.match(inner)
+                    m_nested = _block_open_re.match(inner)
+                    m_nested_inline = _inline_block_re.match(inner)
+                    if m_prop and not m_nested and not m_nested_inline and not inner.lstrip().startswith("+"):
+                        props.append((m_prop.group(1), m_prop.group(2).strip()))
+                depth += opens - closes
+                if depth <= 0:
+                    end = j
+                    idx = kind_counts.get(kind, 0)
+                    kind_counts[kind] = idx + 1
+                    refs.append(ComponentRef(kind=kind, index=idx, abs_index=abs_index, start=start, end=end, properties=props))
+                    abs_index += 1
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                # Unclosed block: treat to EOF
+                end = len(lines) - 1
+                idx = kind_counts.get(kind, 0)
+                kind_counts[kind] = idx + 1
+                refs.append(ComponentRef(kind=kind, index=idx, abs_index=abs_index, start=start, end=end, properties=props))
+                abs_index += 1
+                i = len(lines)
+            continue
+        i += 1
+    return refs
+
+
+def list_components(text: str) -> list[ComponentRef]:
+    return _find_block_ranges(text)
+
+
+def get_component_by_abs_index(text: str, abs_index: int) -> ComponentRef | None:
+    refs = _find_block_ranges(text)
+    for r in refs:
+        if r.abs_index == abs_index:
+            return r
+    return None
+
+
+def get_component_block_text(text: str, abs_index: int) -> str | None:
+    ref = get_component_by_abs_index(text, abs_index)
+    if not ref:
+        return None
+    lines = text.splitlines()
+    return "\n".join(lines[ref.start:ref.end + 1])
+
+
+def delete_component_by_abs_index(text: str, abs_index: int) -> str:
+    ref = get_component_by_abs_index(text, abs_index)
+    if not ref:
+        return text
+    lines = text.splitlines()
+    del lines[ref.start:ref.end + 1]
+    # Also remove one trailing blank line if it leaves double blank lines.
+    while ref.start < len(lines) and ref.start > 0 and lines[ref.start - 1].strip() == "" and (ref.start >= len(lines) or lines[ref.start].strip() == ""):
+        # avoid over-deleting
+        break
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def insert_component(text: str, kind: str, after_abs_index: int | None = None, template_props: list[tuple[str, str]] | None = None) -> str:
+    lines = text.splitlines()
+    block_lines = build_component_block(kind, template_props)
+    refs = _find_block_ranges(text)
+
+    insert_at = len(lines)  # default append
+    if after_abs_index is not None:
+        for r in refs:
+            if r.abs_index == after_abs_index:
+                insert_at = r.end + 1
+                break
+    else:
+        # append after last component, or end of file
+        if refs:
+            insert_at = refs[-1].end + 1
+
+    new_lines = lines[:insert_at]
+    if new_lines and new_lines[-1].strip() != "":
+        new_lines.append("")
+    new_lines.extend(block_lines)
+    if insert_at < len(lines):
+        # keep separation
+        rest = lines[insert_at:]
+        if rest and rest[0].strip() != "":
+            new_lines.append("")
+        new_lines.extend(rest)
+    return "\n".join(new_lines).rstrip("\n") + "\n"
+
+
+def move_component(text: str, abs_index: int, direction: int) -> str:
+    """Move component up (-1) or down (+1)."""
+    refs = _find_block_ranges(text)
+    pos = None
+    for i, r in enumerate(refs):
+        if r.abs_index == abs_index:
+            pos = i
+            break
+    if pos is None:
+        return text
+    new_pos = pos + direction
+    if new_pos < 0 or new_pos >= len(refs):
+        return text
+    # Rebuild by extracting blocks in new order.
+    lines = text.splitlines()
+    blocks = [lines[r.start:r.end + 1] for r in refs]
+    block = blocks.pop(pos)
+    blocks.insert(new_pos, block)
+
+    # Preserve header (globals/comments) before first component.
+    header = lines[:refs[0].start]
+    # Strip trailing blanks from header; we'll add one.
+    while header and header[-1].strip() == "":
+        header.pop()
+
+    out: list[str] = list(header)
+    for b in blocks:
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.extend(b)
+    # Preserve any trailing content after last component (rare)
+    last_end = refs[-1].end
+    tail = lines[last_end + 1:]
+    # keep non-empty tail (comments after last block)
+    if any(l.strip() for l in tail):
+        out.extend(tail)
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def build_component_block(kind: str, props: list[tuple[str, str]] | None = None) -> list[str]:
+    if props is None:
+        props = default_props_for_kind(kind)
+    lines = [f"+ {kind} {{"]
+    for k, v in props:
+        lines.append(f"    {k} = {_format_value(v)}")
+    lines.append("}")
+    return lines
+
+
+def default_props_for_kind(kind: str) -> list[tuple[str, str]]:
+    if kind == "label":
+        return [("text", "Nuevo label"), ("font", "DejaVu Sans Regular 16"), ("color", "#ffffff"), ("left", "10%"), ("top", "10%"), ("width", "80%"), ("height", "40"), ("align", "center")]
+    if kind == "image":
+        return [("file", ""), ("left", "10%"), ("top", "10%"), ("width", "100"), ("height", "100")]
+    if kind == "boot_menu":
+        return [("left", "15%"), ("top", "20%"), ("width", "70%"), ("height", "50%"), ("item_font", "DejaVu Sans Regular 16"), ("item_color", "#cccccc"), ("selected_item_color", "#ffffff"), ("item_height", "30"), ("item_spacing", "10"), ("icon_width", "32"), ("icon_height", "32")]
+    if kind == "progress_bar":
+        return [("id", "__timeout__"), ("left", "10%"), ("top", "90%"), ("width", "80%"), ("height", "20"), ("font", "DejaVu Sans Regular 14"), ("color", "#888888"), ("text_color", "#ffffff"), ("text", "@TIMEOUT_NOTIFICATION_LONG@"), ("align", "center")]
+    if kind in ("hbox", "vbox", "canvas"):
+        return []
+    return [("id", "")]
+
+
+def set_component_property_by_abs(text: str, abs_index: int, prop: str, value: str) -> str:
+    """Set a property inside a component identified by absolute index."""
+    ref = get_component_by_abs_index(text, abs_index)
+    if not ref:
+        return text
+    lines = text.splitlines()
+    # Work within range
+    start, end = ref.start, ref.end
+    prop_re_local = re.compile(rf"^(\s*){re.escape(prop)}\s*[:=]")
+    last_prop_idx: int | None = None
+    indent = "    "
+    depth = 0
+    for j in range(start, end + 1):
+        inner = lines[j]
+        if depth == 1:
+            m = prop_re_local.match(inner)
+            if m:
+                last_prop_idx = j
+                indent = m.group(1) or indent
+        depth += inner.count("{") - inner.count("}")
+    new_line = f"{indent}{prop} = {_format_value(value)}"
+    if last_prop_idx is not None:
+        lines[last_prop_idx] = new_line
+    else:
+        # insert before closing brace
+        lines.insert(end, new_line)
+    return "\n".join(lines) + ("\n" if text.endswith("\n") or True else "")
+
+
+def get_component_prop_map(ref: ComponentRef) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in ref.properties:
+        out[k] = _strip_quotes(v)
+    return out
+
+
+def list_global_keys(text: str) -> list[tuple[str, str]]:
+    globals_out, _, _ = parse_theme_text(text)
+    return [(k, _strip_quotes(v)) for k, v in globals_out]

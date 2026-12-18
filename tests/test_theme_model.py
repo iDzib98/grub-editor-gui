@@ -77,3 +77,23 @@ def test_basic_validate_detects_unbalanced_braces():
 def test_basic_validate_warns_missing_boot_menu():
     issues = theme_model.basic_validate('title-text: "x"\n')
     assert any("boot_menu" in i for i in issues)
+
+def test_list_and_edit_components_by_abs_index():
+    text = """desktop-image: \"bg.png\"\n\n+ label {\n    text = \"Hola\"\n    color = \"#fff\"\n}\n\n+ image {\n    file = \"logo.png\"\n    top = 10%\n}\n"""
+    refs = theme_model.list_components(text)
+    assert len(refs) == 2
+    assert refs[0].kind == "label"
+    assert refs[1].kind == "image"
+
+    new = theme_model.set_component_property_by_abs(text, 1, "file", "logo2.png")
+    ref = theme_model.get_component_by_abs_index(new, 1)
+    props = dict((k, theme_model._strip_quotes(v)) for k, v in ref.properties)
+    assert props["file"] == "logo2.png"
+
+    new2 = theme_model.insert_component(new, "progress_bar", after_abs_index=0)
+    refs2 = theme_model.list_components(new2)
+    assert [r.kind for r in refs2] == ["label", "progress_bar", "image"]
+
+    new3 = theme_model.delete_component_by_abs_index(new2, 0)
+    refs3 = theme_model.list_components(new3)
+    assert [r.kind for r in refs3] == ["progress_bar", "image"]
