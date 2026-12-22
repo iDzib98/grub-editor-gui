@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -12,11 +13,14 @@ from gi.repository import Gtk, GLib, Gdk  # noqa: E402
 
 from ..core import theme_model
 from ..core import grub_config
+from ..core import grub_entries
 from ..core.preview_service import PreviewService
 from ..core.installer_service import apply_theme
 from ..core.system import detect_system
 from .theme_editor import ThemeEditor
 from .preview_panel import PreviewPanel
+from .icon_manager import IconManagerPanel
+from .menu_entries_panel import MenuEntriesPanel
 from .dialogs import show_error, show_info, confirm
 
 
@@ -82,7 +86,17 @@ class MainWindow(Gtk.ApplicationWindow):
         hpaned.pack2(vpaned, resize=True, shrink=False)
 
         self.editor = ThemeEditor(on_changed=self._on_editor_changed)
-        vpaned.pack1(self.editor, resize=True, shrink=False)
+        self.icon_panel = IconManagerPanel(on_changed=self._on_assets_changed)
+        self.entries_panel = MenuEntriesPanel(
+            on_entries_changed=self._on_entries_changed,
+            on_status=self._set_status,
+        )
+
+        self.main_notebook = Gtk.Notebook()
+        self.main_notebook.append_page(self.editor, Gtk.Label(label="Tema"))
+        self.main_notebook.append_page(self.icon_panel, Gtk.Label(label="Iconos"))
+        self.main_notebook.append_page(self.entries_panel, Gtk.Label(label="Entradas GRUB"))
+        vpaned.pack1(self.main_notebook, resize=True, shrink=False)
 
         self.preview_panel = PreviewPanel(
             on_preview=self._on_preview,
@@ -145,9 +159,12 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # ---------- Status / title ----------
     def _set_status(self, msg: str) -> None:
+        if not hasattr(self, "statusbar"):
+            return
         self.statusbar.pop(self._status_ctx)
         self.statusbar.push(self._status_ctx, msg)
-        self.preview_panel.set_status(msg)
+        if hasattr(self, "preview_panel"):
+            self.preview_panel.set_status(msg)
 
     def _update_title(self) -> None:
         name = self.current_dir.name if self.current_dir else "(sin tema)"
@@ -209,6 +226,13 @@ class MainWindow(Gtk.ApplicationWindow):
         current = self.editor.get_text()
         self._dirty = (current != self._saved_text)
         self._update_title()
+
+    def _on_assets_changed(self) -> None:
+        self._refresh_file_list()
+
+    def _on_entries_changed(self, entries: list[dict[str, str]]) -> None:
+        self.editor.preview_canvas.set_entries(entries)
+        self.icon_panel.set_entries(entries)
 
     def _sync_visual_if_needed(self) -> None:
         # If the visual tab is active, apply visual form to text before save/preview.
@@ -435,6 +459,7 @@ class MainWindow(Gtk.ApplicationWindow):
             text = "# theme.txt\n"
             self._set_status(f"Aviso: no existía theme.txt en {directory}. Se creará al guardar.")
         self.editor.set_theme_dir(directory)
+        self.icon_panel.set_theme_dir(directory)
         self.editor.set_text(text)
         self._saved_text = self.editor.get_text()
         self._dirty = False
@@ -524,8 +549,26 @@ class MainWindow(Gtk.ApplicationWindow):
             return
 
         resolution = self.preview_panel.get_resolution()
+        extra_args: list[str] = []
+        preview_cfg_path: str | None = None
+        if self.entries_panel.entries:
+            fd, preview_cfg_path = tempfile.mkstemp(prefix="grub-preview-", suffix=".cfg")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(grub_entries.build_preview_cfg(self.entries_panel.entries))
+                os.chmod(preview_cfg_path, 0o644)
+                extra_args = ["--grub-cfg", preview_cfg_path]
+            except Exception as e:
+                self.preview_panel.append_log(f"[Preview] No se pudo generar grub.cfg de preview: {e}\n")
+                try:
+                    os.unlink(preview_cfg_path)
+                except Exception:
+                    pass
+                preview_cfg_path = None
+
         self.preview_panel.clear_log()
-        self.preview_panel.append_log(f"$ grub2-theme-preview {self.current_dir}" + (f" --resolution {resolution}" if resolution else "") + "\n\n")
+        cmd_desc = f"$ grub2-theme-preview {self.current_dir}" + (f" --resolution {resolution}" if resolution else "") + (" --grub-cfg <entradas editadas>" if extra_args else "") + "\n\n"
+        self.preview_panel.append_log(cmd_desc)
         self.preview_panel.set_running(True)
         self._set_status("Ejecutando vista previa… (cierra la ventana de QEMU para terminar)")
 
@@ -533,10 +576,16 @@ class MainWindow(Gtk.ApplicationWindow):
             result = self.preview_service.run_preview(
                 self.current_dir,
                 resolution=resolution,
+                extra_args=extra_args,
                 on_line=lambda line: GLib.idle_add(self.preview_panel.append_log, line),
             )
             def done():
                 self.preview_panel.set_running(False)
+                if preview_cfg_path:
+                    try:
+                        os.unlink(preview_cfg_path)
+                    except Exception:
+                        pass
                 if result.ok:
                     self._set_status("Vista previa finalizada.")
                 else:

@@ -47,14 +47,8 @@ def can_use_pkexec() -> bool:
     return which("pkexec") is not None
 
 
-def apply_theme(
-    source_dir: str | Path,
-    theme_name: str,
-    *,
-    run_update_grub: bool = True,
-    on_line: Callable[[str], None] | None = None,
-) -> ApplyResult:
-    """Apply a theme using the privileged helper via pkexec.
+def run_privileged_job(job: dict, on_line: Callable[[str], None] | None = None) -> ApplyResult:
+    """Run an arbitrary job through the privileged helper via pkexec.
 
     Runs synchronously; call from a background thread.
     """
@@ -63,8 +57,6 @@ def apply_theme(
         return ApplyResult(False, None, [], "", f"No se encontró el helper privilegiado: {helper}")
     if not can_use_pkexec():
         return ApplyResult(False, None, [], "", "No se encontró 'pkexec'. Instala polkit/pkexec.")
-
-    job = build_apply_job(source_dir, theme_name, run_update_grub=run_update_grub)
 
     # Write job to a temp file readable by root.
     fd, job_path = tempfile.mkstemp(prefix="grub-theme-job-", suffix=".json")
@@ -127,3 +119,51 @@ def apply_theme(
                 os.unlink(job_path)
         except Exception:
             pass
+
+
+def apply_theme(
+    source_dir: str | Path,
+    theme_name: str,
+    *,
+    run_update_grub: bool = True,
+    on_line: Callable[[str], None] | None = None,
+) -> ApplyResult:
+    job = build_apply_job(source_dir, theme_name, run_update_grub=run_update_grub)
+    return run_privileged_job(job, on_line=on_line)
+
+
+def read_grub_cfg(on_line: Callable[[str], None] | None = None) -> tuple[str | None, str | None]:
+    """Read /boot/grub/grub.cfg via a privileged copy (returns text or error)."""
+    fd, dest = tempfile.mkstemp(prefix="grub-cfg-read-", suffix=".cfg")
+    os.close(fd)
+    try:
+        os.chmod(dest, 0o644)
+        res = run_privileged_job({"action": "read_grub_cfg", "dest": dest}, on_line=on_line)
+        if not res.ok:
+            return None, res.error
+        return Path(dest).read_text(encoding="utf-8", errors="replace"), None
+    except Exception as e:
+        return None, str(e)
+    finally:
+        try:
+            os.unlink(dest)
+        except Exception:
+            pass
+
+
+def apply_grub_entries(
+    entries: list[dict],
+    default_grub_overrides: dict[str, str] | None = None,
+    on_line: Callable[[str], None] | None = None,
+) -> ApplyResult:
+    job = {
+        "action": "apply_entries",
+        "entries": entries,
+        "default_grub_overrides": default_grub_overrides or {},
+        "run_update_grub": True,
+    }
+    return run_privileged_job(job, on_line=on_line)
+
+
+def restore_grub_generators(on_line: Callable[[str], None] | None = None) -> ApplyResult:
+    return run_privileged_job({"action": "restore_generators", "run_update_grub": True}, on_line=on_line)

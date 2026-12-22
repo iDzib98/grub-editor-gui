@@ -5,10 +5,16 @@ from pathlib import Path
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf, Pango, PangoCairo  # noqa: E402
 
 from ..core import theme_model
+from ..core.fonts import apply_font
 from ..core.layout import resolve_rect, Rect
+from ..core.pixmap_style import draw_style, resolve_style
 
 
 def _parse_color(value: str | None, fallback=(1, 1, 1, 1)):
@@ -47,6 +53,19 @@ def _set_source(cr, color, alpha_mult=1.0):
     cr.set_source_rgba(r, g, b, a * alpha_mult)
 
 
+def _as_bool(value: str | None, default: bool = True) -> bool:
+    if value is None:
+        return default
+    return str(value).strip().strip('"').lower() not in ("false", "0", "no", "off")
+
+
+def _as_int(value: str | None, default: int) -> int:
+    try:
+        return max(0, int(float(str(value).strip().strip('"'))))
+    except Exception:
+        return default
+
+
 GRUB_TEXT_SAMPLES = {
     "@TIMEOUT_NOTIFICATION_LONG@": "El sistema arrancará en 5 segundos",
     "@TIMEOUT_NOTIFICATION_MIDDLE@": "Arranque en 5 segundos",
@@ -63,9 +82,15 @@ def _sample_text(text: str) -> str:
     out = text
     for k, v in GRUB_TEXT_SAMPLES.items():
         out = out.replace(k, v)
-    # Replace %d with sample
-    out = out.replace("%d", "5")
-    return out
+    return out.replace("%d", "5")
+
+
+DEFAULT_MENU_ENTRIES: list[dict[str, str]] = [
+    {"title": "Debian GNU/Linux", "class": "debian", "id": "debian"},
+    {"title": "Opciones avanzadas para Debian", "class": "debian", "id": "advanced-debian"},
+    {"title": "Windows Boot Manager", "class": "windows", "id": "windows"},
+    {"title": "Memtest86+", "class": "memtest", "id": "memtest"},
+]
 
 
 class PreviewCanvas(Gtk.DrawingArea):
@@ -74,18 +99,26 @@ class PreviewCanvas(Gtk.DrawingArea):
         self.theme_dir: Path | None = None
         self.text: str = ""
         self.selected_abs_index: int | None = None
+        self.entries: list[dict[str, str]] = list(DEFAULT_MENU_ENTRIES)
+        self.selected_entry_index: int = 0
         self.ref_w = 1920
         self.ref_h = 1080
         self.set_size_request(320, 180)
         self.connect("draw", self._on_draw)
 
     def set_theme(self, theme_dir: Path | None, text: str) -> None:
-        self.theme_dir = theme_dir
+        self.theme_dir = Path(theme_dir) if theme_dir else None
         self.text = text or ""
         self.queue_draw()
 
     def set_selected(self, abs_index: int | None) -> None:
         self.selected_abs_index = abs_index
+        self.queue_draw()
+
+    def set_entries(self, entries: list[dict[str, str]] | None) -> None:
+        """Set GRUB menu entries used by the boot_menu approximation."""
+        self.entries = list(entries) if entries else list(DEFAULT_MENU_ENTRIES)
+        self.selected_entry_index = min(self.selected_entry_index, max(0, len(self.entries) - 1))
         self.queue_draw()
 
     def set_resolution(self, w: int, h: int) -> None:
@@ -98,12 +131,10 @@ class PreviewCanvas(Gtk.DrawingArea):
         W = max(1, alloc.width)
         H = max(1, alloc.height)
 
-        # background
         cr.set_source_rgb(0.12, 0.12, 0.14)
         cr.rectangle(0, 0, W, H)
         cr.fill()
 
-        # letterbox fit
         scale = min(W / self.ref_w, H / self.ref_h)
         draw_w = self.ref_w * scale
         draw_h = self.ref_h * scale
@@ -114,14 +145,12 @@ class PreviewCanvas(Gtk.DrawingArea):
         cr.translate(ox, oy)
         cr.scale(scale, scale)
 
-        # theme background
         globals_map = {k: v for k, v in theme_model.list_global_keys(self.text)}
         desk_color = _parse_color(globals_map.get("desktop-color"), (0.18, 0.2, 0.25, 1.0))
         _set_source(cr, desk_color)
         cr.rectangle(0, 0, self.ref_w, self.ref_h)
         cr.fill()
 
-        # desktop image
         desk_img = globals_map.get("desktop-image")
         if desk_img and self.theme_dir:
             p = theme_model.resolve_theme_asset(self.theme_dir, desk_img)
@@ -133,18 +162,18 @@ class PreviewCanvas(Gtk.DrawingArea):
                 except Exception:
                     pass
 
-        # draw components
         refs = theme_model.list_components(self.text)
         for ref in refs:
             props = theme_model.get_component_prop_map(ref)
-            visible = props.get("visible", "true").strip().lower() not in ("false", "0", "no")
-            if not visible:
-                continue
-            rect = resolve_rect(props, self.ref_w, self.ref_h)
+            visible = _as_bool(props.get("visible"), True)
             selected = (self.selected_abs_index == ref.abs_index)
+            rect = resolve_rect(props, self.ref_w, self.ref_h)
+            if not visible:
+                if selected:
+                    self._draw_hidden_selection(cr, ref, rect)
+                continue
             self._draw_component(cr, ref, props, rect, selected)
 
-        # border
         cr.set_source_rgba(1, 1, 1, 0.25)
         cr.set_line_width(2)
         cr.rectangle(0, 0, self.ref_w, self.ref_h)
@@ -152,7 +181,6 @@ class PreviewCanvas(Gtk.DrawingArea):
 
         cr.restore()
 
-        # info label
         cr.set_source_rgba(1, 1, 1, 0.7)
         cr.select_font_face("Sans", 0, 0)
         cr.set_font_size(11)
@@ -160,23 +188,29 @@ class PreviewCanvas(Gtk.DrawingArea):
         cr.show_text(f"Vista previa aprox. {self.ref_w}x{self.ref_h}")
         return False
 
-    def _draw_component(self, cr, ref, props: dict, rect: Rect, selected: bool) -> None:
-        # container
-        if selected:
-            cr.set_source_rgba(1.0, 0.85, 0.2, 0.25)
-            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-            cr.fill()
-            cr.set_source_rgba(1.0, 0.85, 0.2, 0.95)
-            cr.set_line_width(3)
-        else:
-            cr.set_source_rgba(1, 1, 1, 0.08)
-            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-            cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.25)
-            cr.set_line_width(1)
+    def _draw_hidden_selection(self, cr, ref, rect: Rect) -> None:
+        cr.save()
+        cr.set_source_rgba(1.0, 0.85, 0.2, 0.9)
+        cr.set_line_width(3)
+        cr.set_dash([8, 6])
         cr.rectangle(rect.x, rect.y, rect.w, rect.h)
         cr.stroke()
+        cr.set_dash([])
+        self._draw_selection_tag(cr, ref.label + " (oculto)", rect)
+        cr.restore()
 
+    def _draw_selection_tag(self, cr, tag: str, rect: Rect) -> None:
+        w = min(max(90, len(tag) * 8 + 12), max(120, rect.w))
+        cr.set_source_rgba(0, 0, 0, 0.75)
+        cr.rectangle(rect.x, max(0, rect.y - 20), w, 20)
+        cr.fill()
+        cr.set_source_rgba(1.0, 0.9, 0.4, 1.0)
+        cr.select_font_face("Sans", 0, 1)
+        cr.set_font_size(13)
+        cr.move_to(rect.x + 5, max(14, rect.y - 5))
+        cr.show_text(tag[:48])
+
+    def _draw_component(self, cr, ref, props: dict, rect: Rect, selected: bool) -> None:
         kind = ref.kind
         if kind == "label":
             self._draw_label(cr, props, rect)
@@ -189,45 +223,62 @@ class PreviewCanvas(Gtk.DrawingArea):
         else:
             self._draw_generic(cr, kind, rect)
 
-        # label tag
-        tag = ref.label
         if selected:
-            cr.set_source_rgba(0, 0, 0, 0.7)
-            cr.rectangle(rect.x, max(0, rect.y - 18), min(rect.w, max(80, len(tag) * 7 + 10)), 18)
-            cr.fill()
-            cr.set_source_rgba(1.0, 0.9, 0.4, 1.0)
-            cr.select_font_face("Sans", 0, 1)
-            cr.set_font_size(12)
-            cr.move_to(rect.x + 4, max(12, rect.y - 5))
-            cr.show_text(tag[:40])
+            cr.save()
+            cr.set_source_rgba(1.0, 0.85, 0.2, 0.9)
+            cr.set_line_width(3)
+            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+            cr.stroke()
+            self._draw_selection_tag(cr, ref.label, rect)
+            cr.restore()
+        else:
+            cr.save()
+            cr.set_source_rgba(1, 1, 1, 0.10)
+            cr.set_line_width(1)
+            cr.rectangle(rect.x, rect.y, rect.w, rect.h)
+            cr.stroke()
+            cr.restore()
 
-    def _draw_text(self, cr, text: str, x, y, w, h, color, font_desc: str | None = None, align="left"):
-        if not text:
+    def _draw_text(
+        self,
+        cr,
+        text: str,
+        x: float,
+        y: float,
+        w: float,
+        h: float,
+        color,
+        grub_font: str | None = None,
+        align: str = "left",
+        default_px: int = 16,
+    ) -> None:
+        if not text or w <= 0 or h <= 0:
             return
+        cr.save()
+        cr.rectangle(x, y, w, h)
+        cr.clip()
         layout = PangoCairo.create_layout(cr)
         layout.set_text(text, -1)
-        desc = Pango.FontDescription(font_desc or "Sans 12")
-        layout.set_font_description(desc)
-        layout.set_width(max(1, w) * Pango.SCALE)
-        if align == "center":
-            layout.set_alignment(Pango.Alignment.CENTER)
-        elif align == "right":
-            layout.set_alignment(Pango.Alignment.RIGHT)
-        else:
-            layout.set_alignment(Pango.Alignment.LEFT)
+        apply_font(layout, grub_font, self.theme_dir, default_px)
+        # GRUB does not word-wrap; a single line is clipped to the widget width.
+        layout.set_width(-1)
         lw, lh = layout.get_pixel_size()
-        # vertically center-ish
+        if align == "center":
+            tx = x + max(0, (w - lw) / 2)
+        elif align == "right":
+            tx = x + max(0, w - lw)
+        else:
+            tx = x
         ty = y + max(0, (h - lh) / 2)
         _set_source(cr, color)
-        cr.move_to(x, ty)
+        cr.move_to(tx, ty)
         PangoCairo.show_layout(cr, layout)
+        cr.restore()
 
     def _draw_label(self, cr, props, rect: Rect):
         text = _sample_text(props.get("text", ""))
         color = _parse_color(props.get("color"), (1, 1, 1, 1))
-        font = props.get("font")
-        align = props.get("align", "left")
-        self._draw_text(cr, text, rect.x, rect.y, rect.w, rect.h, color, font, align)
+        self._draw_text(cr, text, rect.x, rect.y, rect.w, rect.h, color, props.get("font"), props.get("align", "left"))
 
     def _draw_image(self, cr, props, rect: Rect):
         fname = props.get("file", "")
@@ -236,8 +287,7 @@ class PreviewCanvas(Gtk.DrawingArea):
             p = theme_model.resolve_theme_asset(self.theme_dir, fname)
             if p and p.exists():
                 try:
-                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), rect.w, rect.h, True)
-                    # center inside rect
+                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), max(1, int(rect.w)), max(1, int(rect.h)), True)
                     px = rect.x + (rect.w - pix.get_width()) / 2
                     py = rect.y + (rect.h - pix.get_height()) / 2
                     Gdk.cairo_set_source_pixbuf(cr, pix, px, py)
@@ -251,55 +301,174 @@ class PreviewCanvas(Gtk.DrawingArea):
             cr.fill()
             self._draw_text(cr, fname or "(imagen)", rect.x + 4, rect.y, rect.w - 8, rect.h, (0.8, 0.85, 1, 0.9), "Sans 10", "center")
 
+    def _icon_path(self, entry: dict[str, str]) -> Path | None:
+        if not self.theme_dir:
+            return None
+        icons_dir = self.theme_dir / "icons"
+        explicit = entry.get("icon", "")
+        if explicit:
+            p = theme_model.resolve_theme_asset(self.theme_dir, explicit)
+            if p and p.exists():
+                return p
+        for cls in (entry.get("class", ""), entry.get("id", "")):
+            if not cls:
+                continue
+            for ext in (".png", ".PNG"):
+                p = icons_dir / f"{cls}{ext}"
+                if p.is_file():
+                    return p
+            # GRUB also supports class.suffix.png (e.g. ubuntu.png)
+            for p in icons_dir.glob(f"{cls}.*.png"):
+                if p.is_file():
+                    return p
+        p = icons_dir / "unknown.png"
+        return p if p.is_file() else None
+
+    def _draw_icon(self, cr, entry: dict[str, str], x: float, y: float, w: float, h: float) -> None:
+        p = self._icon_path(entry)
+        if not p or w <= 0 or h <= 0:
+            return
+        try:
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), max(1, int(round(w))), max(1, int(round(h))), True)
+            px = x + (w - pix.get_width()) / 2
+            py = y + (h - pix.get_height()) / 2
+            Gdk.cairo_set_source_pixbuf(cr, pix, px, py)
+            cr.paint()
+        except Exception:
+            pass
+
     def _draw_boot_menu(self, cr, props, rect: Rect):
-        item_color = _parse_color(props.get("item_color"), (0.7, 0.7, 0.7, 1))
+        menu_style = resolve_style(self.theme_dir, props.get("menu_pixmap_style"))
+        draw_style(
+            cr,
+            menu_style,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            fill_color=(0, 0, 0, 0.55),
+            border_color=(1, 1, 1, 0.25),
+            radius=10,
+        )
+
+        item_color = _parse_color(props.get("item_color"), (0.75, 0.75, 0.75, 1))
         sel_color = _parse_color(props.get("selected_item_color"), (1, 1, 1, 1))
-        font = props.get("item_font")
-        item_h = max(18, min(rect.h // 4, int(float(props.get("item_height", "30") or 30))))
-        spacing = max(2, int(float(props.get("item_spacing", "8") or 8)))
-        icon_w = int(float(props.get("icon_width", "24") or 24))
-        icon_h = int(float(props.get("icon_height", "24") or 24))
+        item_h = _as_int(props.get("item_height"), 30)
+        spacing = _as_int(props.get("item_spacing"), 8)
+        padding = _as_int(props.get("item_padding"), 2)
+        icon_w = _as_int(props.get("icon_width"), 24)
+        icon_h = _as_int(props.get("icon_height"), 24)
+        icon_space = _as_int(props.get("item_icon_space"), 5)
+        show_scrollbar = _as_bool(props.get("scrollbar"), False)
+        sb_w = _as_int(props.get("scrollbar_width"), 16) if show_scrollbar else 0
 
-        # frame
-        cr.set_source_rgba(0, 0, 0, 0.25)
-        cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-        cr.fill()
+        content_x = rect.x + padding
+        content_y = rect.y + padding
+        content_w = max(0, rect.w - 2 * padding - sb_w)
+        content_h = max(0, rect.h - 2 * padding)
+        line_h = max(12, item_h + spacing)
 
-        entries = ["Ubuntu", "Opciones avanzadas", "Windows Boot Manager", "Memtest86+"]
-        y = rect.y + 8
-        for i, name in enumerate(entries):
-            if y + item_h > rect.y + rect.h - 4:
+        entries = self.entries
+        visible_count = max(1, content_h // max(1, line_h))
+        sel_style = resolve_style(self.theme_dir, props.get("selected_item_pixmap_style"))
+        item_style = resolve_style(self.theme_dir, props.get("item_pixmap_style"))
+
+        cr.save()
+        cr.rectangle(content_x, content_y, content_w, content_h)
+        cr.clip()
+        for i, entry in enumerate(entries):
+            y = content_y + i * line_h
+            if y > content_y + content_h:
                 break
-            is_sel = (i == 0)
+            is_sel = (i == self.selected_entry_index)
             if is_sel:
-                cr.set_source_rgba(sel_color[0], sel_color[1], sel_color[2], 0.15)
-                cr.rectangle(rect.x + 4, y, rect.w - 8, item_h)
-                cr.fill()
-            # icon placeholder
-            ix = rect.x + 10
-            iy = y + max(0, (item_h - icon_h) / 2)
-            cr.set_source_rgba(0.6, 0.6, 0.6, 0.6)
-            cr.rectangle(ix, iy, icon_w, icon_h)
+                draw_style(
+                    cr,
+                    sel_style,
+                    content_x,
+                    y,
+                    content_w,
+                    min(item_h, content_y + content_h - y),
+                    fill_color=(sel_color[0], sel_color[1], sel_color[2], 0.18),
+                    border_color=(sel_color[0], sel_color[1], sel_color[2], 0.5),
+                    radius=5,
+                )
+            elif item_style.found:
+                draw_style(
+                    cr,
+                    item_style,
+                    content_x,
+                    y,
+                    content_w,
+                    min(item_h, content_y + content_h - y),
+                    fill_color=(0, 0, 0, 0),
+                    border_color=(0, 0, 0, 0),
+                    radius=5,
+                )
+
+            ih = min(item_h, max(1, content_y + content_h - y))
+            tx = content_x + padding
+            if icon_w > 0 and icon_h > 0:
+                ix = tx
+                iy = y + max(0, (ih - icon_h) / 2)
+                self._draw_icon(cr, entry, ix, iy, icon_w, icon_h)
+                tx += icon_w + icon_space
+            self._draw_text(
+                cr,
+                entry.get("title", ""),
+                tx,
+                y,
+                max(0, content_x + content_w - tx - padding),
+                ih,
+                sel_color if is_sel else item_color,
+                props.get("item_font"),
+                "left",
+                default_px=16,
+            )
+        cr.restore()
+
+        if show_scrollbar and sb_w > 0:
+            self._draw_scrollbar(cr, props, rect, content_y, content_h, visible_count, len(entries), sb_w)
+
+    def _draw_scrollbar(self, cr, props, rect: Rect, top: float, height: float, visible: int, total: int, sb_w: int):
+        sx = rect.x + rect.w - sb_w - 2
+        sy = top
+        sh = height
+        frame_style = resolve_style(self.theme_dir, props.get("scrollbar_frame"))
+        if frame_style.found:
+            draw_style(cr, frame_style, sx, sy, sb_w, sh, fill_color=(0, 0, 0, 0.3), border_color=(1, 1, 1, 0.2), radius=4)
+        else:
+            cr.set_source_rgba(0, 0, 0, 0.35)
+            cr.rectangle(sx, sy, sb_w, sh)
+            cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.2)
+            cr.rectangle(sx, sy, sb_w, sh)
             cr.stroke()
-            tx = ix + icon_w + 10
-            self._draw_text(cr, name, tx, y, rect.w - (tx - rect.x) - 10, item_h, sel_color if is_sel else item_color, font, "left")
-            y += item_h + spacing
+
+        thumb_ratio = min(1.0, visible / max(1, total))
+        thumb_h = max(18, sh * thumb_ratio)
+        thumb_y = sy + min(sh - thumb_h, self.selected_entry_index * (sh - thumb_h) / max(1, total - visible))
+        thumb_style = resolve_style(self.theme_dir, props.get("scrollbar_thumb"))
+        draw_style(
+            cr,
+            thumb_style,
+            sx,
+            thumb_y,
+            sb_w,
+            thumb_h,
+            fill_color=(0.65, 0.65, 0.65, 0.85),
+            border_color=(1, 1, 1, 0.4),
+            radius=4,
+        )
 
     def _draw_progress_bar(self, cr, props, rect: Rect):
-        color = _parse_color(props.get("color"), (0.5, 0.5, 0.5, 1))
         text_color = _parse_color(props.get("text_color"), (1, 1, 1, 1))
+        color = _parse_color(props.get("color"), (0.5, 0.5, 0.5, 1))
         text = _sample_text(props.get("text", ""))
-        # bar background
-        cr.set_source_rgba(color[0], color[1], color[2], 0.25)
-        cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-        cr.fill()
-        # progress fill
-        cr.set_source_rgba(color[0], color[1], color[2], 0.75)
-        cr.rectangle(rect.x, rect.y, rect.w * 0.6, rect.h)
-        cr.fill()
-        cr.set_source_rgba(color[0], color[1], color[2], 1)
-        cr.rectangle(rect.x, rect.y, rect.w, rect.h)
-        cr.stroke()
+        bar_style = resolve_style(self.theme_dir, props.get("bar_style"))
+        hi_style = resolve_style(self.theme_dir, props.get("highlight_style"))
+        draw_style(cr, bar_style, rect.x, rect.y, rect.w, rect.h, fill_color=(color[0], color[1], color[2], 0.3), border_color=(color[0], color[1], color[2], 0.8), radius=4)
+        draw_style(cr, hi_style, rect.x, rect.y, rect.w * 0.6, rect.h, fill_color=(color[0], color[1], color[2], 0.75), border_color=(0, 0, 0, 0), radius=4)
         self._draw_text(cr, text, rect.x + 4, rect.y, rect.w - 8, rect.h, text_color, props.get("font"), props.get("align", "center"))
 
     def _draw_generic(self, cr, kind: str, rect: Rect):

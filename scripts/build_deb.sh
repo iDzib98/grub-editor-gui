@@ -26,8 +26,8 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: grub-editor-gui contributors <noreply@example.com>
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, grub-common
-Recommends: qemu-system-x86, mtools, xorriso, pkexec | policykit-1
-Suggests: grub2-theme-preview
+Recommends: qemu-system-x86, mtools, xorriso, librsvg2-common, librsvg2-bin, pkexec | policykit-1
+Suggests: grub2-theme-preview, imagemagick
 Description: Editor gráfico de temas GRUB2 con vista previa real
  grub-editor-gui es un editor GTK para temas GRUB2.
  Permite abrir/crear temas, editar theme.txt, previsualizar con

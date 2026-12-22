@@ -855,7 +855,7 @@ class ThemeEditor(Gtk.Box):
             self.on_changed()
 
     def _on_tab_switched(self, _notebook, _page, page_num):
-        if self._loading:
+        if self._loading or not hasattr(self, "buffer"):
             return
         current = self.notebook.get_current_page()
         # Leaving Visual -> apply visual changes to text.
