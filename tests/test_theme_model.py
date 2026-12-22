@@ -97,3 +97,44 @@ def test_list_and_edit_components_by_abs_index():
     new3 = theme_model.delete_component_by_abs_index(new2, 0)
     refs3 = theme_model.list_components(new3)
     assert [r.kind for r in refs3] == ["progress_bar", "image"]
+
+
+def test_format_value_quotes_grub_strings():
+    # GRUB gfxmenu requires quoted string literals; bare values are only
+    # numbers, geometry expressions and booleans.
+    assert theme_model._format_value("background.png") == '"background.png"'
+    assert theme_model._format_value("center") == '"center"'
+    assert theme_model._format_value("#eff0f1") == '"#eff0f1"'
+    assert theme_model._format_value("@TIMEOUT_NOTIFICATION_LONG@") == '"@TIMEOUT_NOTIFICATION_LONG@"'
+    assert theme_model._format_value("*") == '"*"'
+    assert theme_model._format_value("") == '""'
+    assert theme_model._format_value("50%-200") == "50%-200"
+    assert theme_model._format_value("100%-87") == "100%-87"
+    assert theme_model._format_value("20%") == "20%"
+    assert theme_model._format_value("400") == "400"
+    assert theme_model._format_value("true") == "true"
+    assert theme_model._format_value("false") == "false"
+
+
+def test_roundtrip_theme_preserves_quotes():
+    text = (
+        'desktop-image: "background.png"\n'
+        'terminal-box: "terminal_*.png"\n'
+        'title-text: ""\n'
+        '\n'
+        '+ progress_bar {\n'
+        '    id = "__timeout__"\n'
+        '    text = "@TIMEOUT_NOTIFICATION_LONG@"\n'
+        '    bar_style = "*"\n'
+        '    left = 50%-300\n'
+        '    top = 95%-30\n'
+        '    visible = false\n'
+        '}\n'
+    )
+    out = text
+    for k, v in theme_model.list_global_keys(text):
+        out = theme_model.set_global(out, k, v)
+    for ref in theme_model.list_components(out):
+        for k, v in theme_model.get_component_prop_map(ref).items():
+            out = theme_model.set_component_property_by_abs(out, ref.abs_index, k, v)
+    assert out == text

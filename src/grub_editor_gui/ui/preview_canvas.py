@@ -137,6 +137,9 @@ class PreviewCanvas(Gtk.DrawingArea):
         refs = theme_model.list_components(self.text)
         for ref in refs:
             props = theme_model.get_component_prop_map(ref)
+            visible = props.get("visible", "true").strip().lower() not in ("false", "0", "no")
+            if not visible:
+                continue
             rect = resolve_rect(props, self.ref_w, self.ref_h)
             selected = (self.selected_abs_index == ref.abs_index)
             self._draw_component(cr, ref, props, rect, selected)

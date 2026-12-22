@@ -1152,16 +1152,18 @@ class ThemeEditor(Gtk.Box):
         for spec in specs:
             key = spec[0]
             val = self._get_field_value(self._detail_fields, key)
+            existed = any(k == key for k, _ in ref.properties)
             # For bool/choice empty means maybe unset; for text we skip empty? keep empty only if it existed.
             if val == "" and key not in {"text"}:
-                # if property existed before, keep ability to clear by setting? skip
-                # but better: if existed, set empty only for explicit text; else skip
-                existed = any(k == key for k, _ in ref.properties)
                 if not existed:
                     continue
                 # For non-text fields, don't write empty unless it's meaningful
                 if spec[2] not in ("text",):
                     continue
+            # Do not silently inject 'visible = false' (or other unchecked bools)
+            # into blocks that never declared them: GRUB treats absent visible as true.
+            if spec[2] == "bool" and not existed and val == "false":
+                continue
             text = theme_model.set_component_property_by_abs(text, abs_index, key, val)
             # refresh ref index not needed (same abs index), but properties shifted; re-fetch
             ref2 = theme_model.get_component_by_abs_index(text, abs_index)

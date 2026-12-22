@@ -52,14 +52,24 @@ def _strip_quotes(value: str) -> str:
     return v
 
 
+# GRUB's theme.txt parser requires string literals to be quoted. Only numbers,
+# geometry expressions (e.g. 50%, 50%-200) and booleans may appear bare;
+# everything else (filenames, colors, fonts, align, patterns, @VARIABLE@, '*')
+# must be wrapped in double quotes or gfxmenu fails to load the theme.
+_BARE_VALUE_RE = re.compile(
+    r"^(?:true|false|[0-9]+%?(?:[+-][0-9]+%?)*)$",
+    re.IGNORECASE,
+)
+
+
 def _format_value(value: str) -> str:
-    # Quote if contains spaces, '#', or special chars common in GRUB values.
-    if value == "":
+    v = str(value).strip()
+    if v == "":
         return '""'
-    if re.search(r"[\s#{}()]", value):
-        escaped = value.replace('"', '\\"')
-        return f'"{escaped}"'
-    return value
+    if _BARE_VALUE_RE.match(v):
+        return v
+    escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 # Accept both ':' and '=' as separators (GRUB uses ':' for globals, '=' inside components).
