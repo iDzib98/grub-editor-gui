@@ -10,6 +10,7 @@ class SystemInfo:
     has_qemu: bool
     has_kvm: bool
     has_grub2_theme_preview: bool
+    has_mtools: bool
     update_grub_cmd: list[str] | None
     grub_mkconfig_cmd: list[str] | None
     has_pkexec: bool
@@ -47,6 +48,7 @@ def detect_system() -> SystemInfo:
         has_qemu=which("qemu-system-x86_64") is not None,
         has_kvm=os.path.exists("/dev/kvm"),
         has_grub2_theme_preview=which("grub2-theme-preview") is not None,
+        has_mtools=which("mcopy") is not None,
         update_grub_cmd=detect_update_grub(),
         grub_mkconfig_cmd=detect_grub_mkconfig(),
         has_pkexec=which("pkexec") is not None,

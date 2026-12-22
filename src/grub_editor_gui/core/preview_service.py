@@ -40,6 +40,12 @@ class PreviewService:
                 False,
                 "No se encontró 'qemu-system-x86_64'. Instala QEMU (paquete qemu-system-x86).",
             )
+        if not info.has_mtools:
+            return (
+                False,
+                "No se encontró 'mcopy' (mtools), necesario para grub2-theme-preview.\n"
+                "Instálalo con: sudo apt install mtools",
+            )
         # KVM is optional but nice.
         if not info.has_kvm:
             return (True, "Aviso: /dev/kvm no está disponible; la preview funcionará más lenta (sin KVM).")
@@ -128,11 +134,19 @@ class PreviewService:
 
         out = "".join(output_lines)
         rc = proc.returncode
+        error = None
+        if rc != 0:
+            error = f"El proceso terminó con código {rc}."
+            if "mcopy" in out and "mtools" in out:
+                error = (
+                    "Falta 'mcopy' (paquete mtools), requerido por grub2-theme-preview.\n"
+                    "Instálalo con: sudo apt install mtools"
+                )
         return PreviewResult(
             ok=(rc == 0),
             returncode=rc,
             command=cmd,
             stdout=out,
             stderr="",
-            error=None if rc == 0 else f"El proceso terminó con código {rc}.",
+            error=error,
         )
