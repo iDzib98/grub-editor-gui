@@ -163,6 +163,7 @@ class MainWindow(Gtk.ApplicationWindow):
         parts.append("kvm: sí" if info.has_kvm else "kvm: no")
         parts.append("preview: sí" if info.has_grub2_theme_preview else "preview: NO (grub2-theme-preview)")
         parts.append("mtools: sí" if info.has_mtools else "mtools: NO")
+        parts.append("xorriso: sí" if info.has_xorriso else "xorriso: NO")
         parts.append("update-grub: sí" if info.update_grub_cmd else "update-grub: NO")
         parts.append("pkexec: sí" if info.has_pkexec else "pkexec: NO")
         msg = "Sistema: " + " | ".join(parts)
@@ -517,8 +518,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         ok, msg = self.preview_service.backend_status()
         self.preview_panel.append_log(f"\n[Preview] {msg}\n")
-        info = detect_system()
-        if not info.has_grub2_theme_preview or not info.has_qemu or not info.has_mtools:
+        if not ok:
             show_error(self, "Preview no disponible", msg)
             self._set_status("Preview no disponible.")
             return

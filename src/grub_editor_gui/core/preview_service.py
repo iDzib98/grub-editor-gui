@@ -11,6 +11,27 @@ from typing import Callable
 from .system import detect_system, preview_backend_command
 
 
+_MISSING_COMMAND_HINTS = (
+    ("mcopy", "mtools"),
+    ("mformat", "mtools"),
+    ("xorriso", "xorriso"),
+    ("qemu-system-", "qemu-system-x86"),
+    ("grub-mkrescue", "grub-common"),
+)
+
+
+def _friendly_preview_error(output: str, returncode: int | None) -> str | None:
+    if returncode == 0:
+        return None
+    for command, package in _MISSING_COMMAND_HINTS:
+        if f'Command "{command}' in output:
+            return (
+                f"Falta '{command}' (paquete {package}), requerido por grub2-theme-preview.\n"
+                f"Instálalo con: sudo apt install {package}"
+            )
+    return f"El proceso terminó con código {returncode}."
+
+
 @dataclass
 class PreviewResult:
     ok: bool
@@ -28,23 +49,25 @@ class PreviewService:
 
     def backend_status(self) -> tuple[bool, str]:
         info = detect_system()
+        missing: list[str] = []
         if not info.has_grub2_theme_preview:
-            return (
-                False,
+            missing.append(
                 "No se encontró 'grub2-theme-preview'. Instálalo con:\n"
                 "  python3 -m pip install --user grub2-theme-preview\n"
-                "y asegúrate de que ~/.local/bin esté en tu PATH.",
+                "y asegúrate de que ~/.local/bin esté en tu PATH."
             )
         if not info.has_qemu:
-            return (
-                False,
-                "No se encontró 'qemu-system-x86_64'. Instala QEMU (paquete qemu-system-x86).",
-            )
+            missing.append("No se encontró 'qemu-system-x86_64' (paquete qemu-system-x86).")
         if not info.has_mtools:
+            missing.append("No se encontró 'mcopy'/'mformat' (paquete mtools).")
+        if not info.has_xorriso:
+            missing.append("No se encontró 'xorriso' (paquete xorriso).")
+        if missing:
             return (
                 False,
-                "No se encontró 'mcopy' (mtools), necesario para grub2-theme-preview.\n"
-                "Instálalo con: sudo apt install mtools",
+                "Faltan dependencias para la vista previa:\n- "
+                + "\n- ".join(missing)
+                + "\n\nInstálalas con: sudo apt install qemu-system-x86 mtools xorriso",
             )
         # KVM is optional but nice.
         if not info.has_kvm:
@@ -134,14 +157,7 @@ class PreviewService:
 
         out = "".join(output_lines)
         rc = proc.returncode
-        error = None
-        if rc != 0:
-            error = f"El proceso terminó con código {rc}."
-            if "mcopy" in out and "mtools" in out:
-                error = (
-                    "Falta 'mcopy' (paquete mtools), requerido por grub2-theme-preview.\n"
-                    "Instálalo con: sudo apt install mtools"
-                )
+        error = _friendly_preview_error(out, rc)
         return PreviewResult(
             ok=(rc == 0),
             returncode=rc,
