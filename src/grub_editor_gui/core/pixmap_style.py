@@ -12,8 +12,9 @@ from pathlib import Path
 
 import gi
 
+gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf  # noqa: E402
 
 PIECES = ("nw", "n", "ne", "w", "c", "e", "sw", "s", "se")
 
@@ -23,6 +24,10 @@ class PixmapStyle:
     pieces: dict[str, Path]
     corner_w: int = 0
     corner_h: int = 0
+    left_pad: int = 0
+    top_pad: int = 0
+    right_pad: int = 0
+    bottom_pad: int = 0
 
     @property
     def found(self) -> bool:
@@ -74,22 +79,33 @@ def resolve_style(theme_dir: Path | None, pattern: str | None) -> PixmapStyle:
         if exact.is_file():
             pieces["c"] = exact
 
-    cw = ch = 0
-    for corner in ("nw", "ne", "sw", "se"):
-        if corner in pieces:
-            w, h = _image_size(pieces[corner])
-            if w > cw:
-                cw = w
-            if h > ch:
-                ch = h
-    if cw == 0 and "n" in pieces:
-        cw, _ = _image_size(pieces["n"])
-    if ch == 0 and "w" in pieces:
-        _, ch = _image_size(pieces["w"])
-    if cw == 0 and "c" in pieces:
-        cw, ch = _image_size(pieces["c"])
+    def width(key: str) -> int:
+        return _image_size(pieces[key])[0] if key in pieces else 0
 
-    return PixmapStyle(pieces=pieces, corner_w=max(0, cw), corner_h=max(0, ch))
+    def height(key: str) -> int:
+        return _image_size(pieces[key])[1] if key in pieces else 0
+
+    # Match grub-core/gfxmenu/widget-box.c: box padding is the maximum size
+    # of each side and its adjacent corners.
+    left = max(width("w"), width("nw"), width("sw"))
+    right = max(width("e"), width("ne"), width("se"))
+    top = max(height("n"), height("nw"), height("ne"))
+    bottom = max(height("s"), height("sw"), height("se"))
+
+    # The 3-piece vertical thumb uses n/c/s as fixed-height caps.
+    if set(pieces) == {"n", "c", "s"}:
+        top = height("n")
+        bottom = height("s")
+
+    return PixmapStyle(
+        pieces=pieces,
+        corner_w=max(left, right),
+        corner_h=max(top, bottom),
+        left_pad=left,
+        top_pad=top,
+        right_pad=right,
+        bottom_pad=bottom,
+    )
 
 
 def load_style_from_files(theme_dir: Path | None, prefix: str, suffix: str = ".png") -> PixmapStyle:
@@ -137,41 +153,42 @@ def draw_style(
         _draw_rounded_fallback(cr, x, y, w, h, fill_color, border_color, radius)
         return False
 
-    cw = min(style.corner_w, max(0, w / 2))
-    ch = min(style.corner_h, max(0, h / 2))
     p = style.pieces
-
-    # Center fill first (stretched), so corners/edges overlay cleanly.
-    if "c" in p:
-        _paint_piece(cr, p["c"], x + cw, y + ch, w - 2 * cw, h - 2 * ch, True, True)
-    else:
-        cr.set_source_rgba(*fill_color)
-        cr.rectangle(x + cw, y + ch, max(0, w - 2 * cw), max(0, h - 2 * ch))
-        cr.fill()
-
-    # Edges
-    if "n" in p:
-        _paint_piece(cr, p["n"], x + cw, y, w - 2 * cw, ch, True, False)
-    if "s" in p:
-        _paint_piece(cr, p["s"], x + cw, y + h - ch, w - 2 * cw, ch, True, False)
-    if "w" in p:
-        _paint_piece(cr, p["w"], x, y + ch, cw, h - 2 * ch, False, True)
-    if "e" in p:
-        _paint_piece(cr, p["e"], x + w - cw, y + ch, cw, h - 2 * ch, False, True)
-
-    # Corners
-    for key, cx, cy in (
-        ("nw", x, y),
-        ("ne", x + w - cw, y),
-        ("sw", x, y + h - ch),
-        ("se", x + w - cw, y + h - ch),
-    ):
-        if key in p:
-            _paint_piece(cr, p[key], cx, cy, cw, ch, False, False)
-
-    # If only center exists, draw it across the whole rect to avoid gaps.
-    if len(p) == 1 and "c" in p:
+    if set(p) == {"c"}:
         _paint_piece(cr, p["c"], x, y, w, h, True, True)
+        return True
+
+    left = style.left_pad
+    right = style.right_pad
+    top = style.top_pad
+    bottom = style.bottom_pad
+    content_w = max(0, w - left - right)
+    content_h = max(0, h - top - bottom)
+
+    # Match GRUB's box widget: scale N/S to content width, E/W to content
+    # height, and the center to the content dimensions. Corners are blitted
+    # at their native pixel size (never squeezed to fit).
+    if "c" in p:
+        _paint_piece(cr, p["c"], x + left, y + top, content_w, content_h, True, True)
+    if "n" in p:
+        _paint_piece(cr, p["n"], x + left, y, content_w, _image_size(p["n"])[1], True, False)
+    if "s" in p:
+        sw, sh = _image_size(p["s"])
+        _paint_piece(cr, p["s"], x + left, y + h - sh, content_w, sh, True, False)
+    if "w" in p:
+        ww, wh = _image_size(p["w"])
+        _paint_piece(cr, p["w"], x, y + top, ww, content_h, False, True)
+    if "e" in p:
+        ew, eh = _image_size(p["e"])
+        _paint_piece(cr, p["e"], x + w - ew, y + top, ew, content_h, False, True)
+
+    for key in ("nw", "ne", "sw", "se"):
+        if key not in p:
+            continue
+        pw, ph = _image_size(p[key])
+        cx = x if key in ("nw", "sw") else x + w - pw
+        cy = y if key in ("nw", "ne") else y + h - ph
+        _paint_piece(cr, p[key], cx, cy, pw, ph, False, False)
     return True
 
 

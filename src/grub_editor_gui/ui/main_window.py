@@ -15,12 +15,13 @@ from ..core import theme_model
 from ..core import grub_config
 from ..core import grub_entries
 from ..core.preview_service import PreviewService
-from ..core.installer_service import apply_theme
+from ..core.installer_service import apply_theme, apply_plymouth_theme, stage_theme_source
 from ..core.system import detect_system
 from .theme_editor import ThemeEditor
 from .preview_panel import PreviewPanel
 from .icon_manager import IconManagerPanel
 from .menu_entries_panel import MenuEntriesPanel
+from .plymouth_panel import PlymouthPanel
 from .dialogs import show_error, show_info, confirm
 
 
@@ -41,6 +42,9 @@ class MainWindow(Gtk.ApplicationWindow):
         self.preview_service = PreviewService()
 
         self._build_ui()
+        self.editor._preview_res_combo.connect("changed", self._on_approx_resolution_changed)
+        self.preview_panel.res_combo.connect("changed", self._on_qemu_resolution_changed)
+        self._sync_approx_resolution(self.preview_panel.res_combo.get_active_text())
         self._update_title()
         self._refresh_system_status()
         self.connect("delete-event", self._on_delete)
@@ -86,16 +90,21 @@ class MainWindow(Gtk.ApplicationWindow):
         hpaned.pack2(vpaned, resize=True, shrink=False)
 
         self.editor = ThemeEditor(on_changed=self._on_editor_changed)
+        visual_page, text_page = self.editor.take_editor_pages()
         self.icon_panel = IconManagerPanel(on_changed=self._on_assets_changed)
         self.entries_panel = MenuEntriesPanel(
             on_entries_changed=self._on_entries_changed,
             on_status=self._set_status,
         )
+        self.plymouth_panel = PlymouthPanel(on_apply=self._on_apply_plymouth)
 
         self.main_notebook = Gtk.Notebook()
-        self.main_notebook.append_page(self.editor, Gtk.Label(label="Tema"))
+        self.main_notebook.append_page(visual_page, Gtk.Label(label="Visual"))
+        self.main_notebook.append_page(text_page, Gtk.Label(label="Texto (theme.txt)"))
         self.main_notebook.append_page(self.icon_panel, Gtk.Label(label="Iconos"))
         self.main_notebook.append_page(self.entries_panel, Gtk.Label(label="Entradas GRUB"))
+        self.main_notebook.append_page(self.plymouth_panel, Gtk.Label(label="Plymouth"))
+        self.main_notebook.connect("switch-page", self._on_main_tab_switched)
         vpaned.pack1(self.main_notebook, resize=True, shrink=False)
 
         self.preview_panel = PreviewPanel(
@@ -234,10 +243,47 @@ class MainWindow(Gtk.ApplicationWindow):
         self.editor.preview_canvas.set_entries(entries)
         self.icon_panel.set_entries(entries)
 
+    def _set_combo_text(self, combo: Gtk.ComboBoxText, value: str) -> bool:
+        model = combo.get_model()
+        if model is None:
+            return False
+        for index in range(model.iter_n_children(None)):
+            if combo.get_active_text() == value:
+                return True
+            path = Gtk.TreePath.new_from_indices([index])
+            itr = model.get_iter(path)
+            if model.get_value(itr, 0) == value:
+                combo.set_active(index)
+                return True
+        return False
+
+    def _sync_approx_resolution(self, value: str | None) -> None:
+        # QEMU's "auto" mode is approximated at the panel's default mode.
+        target = value if value and value != "auto" else "1024x768"
+        self._set_combo_text(self.editor._preview_res_combo, target)
+
+    def _on_qemu_resolution_changed(self, combo) -> None:
+        self._sync_approx_resolution(combo.get_active_text())
+
+    def _on_approx_resolution_changed(self, combo) -> None:
+        target = combo.get_active_text()
+        if not target:
+            return
+        qemu_combo = self.preview_panel.res_combo
+        if qemu_combo.get_active_text() != target:
+            self._set_combo_text(qemu_combo, target)
+
     def _sync_visual_if_needed(self) -> None:
         # If the visual tab is active, apply visual form to text before save/preview.
-        if self.editor.notebook.get_current_page() == 0:
+        if self.main_notebook.get_current_page() == 0:
             self.editor.apply_visual_to_text()
+
+    def _on_main_tab_switched(self, notebook, page, page_num) -> None:
+        self.editor._on_tab_switched(notebook, page, page_num)
+        if page_num == 4:
+            self.preview_panel.hide()
+        else:
+            self.preview_panel.show()
 
     def _confirm_discard_if_dirty(self) -> bool:
         if not self._dirty:
@@ -468,15 +514,21 @@ class MainWindow(Gtk.ApplicationWindow):
         self._update_title()
         if model.parse_errors:
             self.preview_panel.append_log("[Carga] Avisos:\n" + "\n".join(f"- {e}" for e in model.parse_errors) + "\n")
-        writable = os.access(directory, os.W_OK)
+        writable = self._can_write_current_theme()
         suffix = "" if writable else " (solo lectura: usa 'Guardar como…')"
         self._set_status(f"Tema cargado: {directory}{suffix}")
+
+    def _can_write_current_theme(self) -> bool:
+        if not self.current_dir or not os.access(self.current_dir, os.W_OK | os.X_OK):
+            return False
+        theme_txt = self.current_dir / theme_model.THEME_TXT
+        return not theme_txt.exists() or os.access(theme_txt, os.W_OK)
 
     def action_save(self) -> bool:
         if not self.current_dir:
             show_error(self, "Sin tema", "Abre o crea un tema primero.")
             return False
-        if not os.access(self.current_dir, os.W_OK):
+        if not self._can_write_current_theme():
             show_error(
                 self,
                 "Sin permisos de escritura",
@@ -606,13 +658,6 @@ class MainWindow(Gtk.ApplicationWindow):
             show_error(self, "Sin tema", "Abre o crea un tema primero.")
             return
         self._sync_visual_if_needed()
-        if not self.action_save():
-            return
-
-        name = self.preview_panel.get_theme_name() or self.current_dir.name
-        if not name or "/" in name or name in {".", ".."}:
-            show_error(self, "Nombre inválido", "Indica un nombre de tema válido.")
-            return
 
         info = detect_system()
         if not info.has_pkexec:
@@ -622,19 +667,52 @@ class MainWindow(Gtk.ApplicationWindow):
             show_error(self, "Falta update-grub/grub-mkconfig", "No se encontró un comando para regenerar la configuración de GRUB.")
             return
 
+        source_is_writable = self._can_write_current_theme()
+        if source_is_writable and not self.action_save():
+            return
+
+        name = self.preview_panel.get_theme_name() or self.current_dir.name
+        if not name or "/" in name or name in {".", ".."}:
+            show_error(self, "Nombre inválido", "Indica un nombre de tema válido.")
+            return
+
         issues = theme_model.basic_validate(self.editor.get_text())
         warn = ""
         if issues:
             warn = "\n\nAvisos de validación:\n" + "\n".join(f"- {i}" for i in issues[:8])
 
+        readonly_note = ""
+        if not source_is_writable:
+            readonly_note = (
+                "El tema original es de solo lectura. Se aplicará una copia temporal "
+                "con los cambios actuales; el original no se modificará.\n\n"
+            )
         msg = (
             f"Esto instalará el tema en:\n  /boot/grub/themes/{name}/\n\n"
             f"Y configurará GRUB_THEME en /etc/default/grub, luego ejecutará update-grub.\n\n"
             f"Se crearán backups automáticos en /var/backups/grub-editor-gui/.\n"
-            f"{warn}\n\n¿Continuar?"
+            "Si /etc/default/grub.d/cutefish-plymouth-theme.cfg fija el tema Cutefish, "
+            "se respaldará y retirará; también dejarán de aplicarse los otros ajustes "
+            "que contenga ese archivo.\n\n"
+            f"{readonly_note}{warn}\n\n¿Continuar?"
         )
         if not confirm(self, "Aplicar tema al sistema", msg, ok_label="Aplicar tema"):
             return
+
+        source_dir = self.current_dir
+        staging = None
+        if not source_is_writable:
+            try:
+                staging, source_dir = stage_theme_source(
+                    self.current_dir, self.editor.get_text()
+                )
+            except Exception as e:
+                show_error(
+                    self,
+                    "No se pudo preparar el tema",
+                    f"No se pudo crear una copia temporal de:\n{self.current_dir}\n\n{e}",
+                )
+                return
 
         self.preview_panel.clear_log()
         self.preview_panel.append_log(f"[Aplicar] Instalando tema '{name}'...\n")
@@ -642,21 +720,99 @@ class MainWindow(Gtk.ApplicationWindow):
         self._set_status("Aplicando tema (se pedirá autorización)…")
 
         def worker():
-            result = apply_theme(
-                self.current_dir,
-                name,
-                run_update_grub=True,
-                on_line=lambda line: GLib.idle_add(self.preview_panel.append_log, line),
-            )
+            result = None
+            apply_error = None
+            try:
+                result = apply_theme(
+                    source_dir,
+                    name,
+                    run_update_grub=True,
+                    on_line=lambda line: GLib.idle_add(self.preview_panel.append_log, line),
+                )
+            except Exception as e:
+                apply_error = str(e)
+            finally:
+                if staging is not None:
+                    staging.cleanup()
+
             def done():
                 self.preview_panel.set_running(False)
-                if result.ok:
-                    self._set_status("Tema aplicado correctamente.")
-                    show_info(self, "Tema aplicado", f"El tema '{name}' se instaló y GRUB se actualizó.\n\nReinicia para verlo en el menú de GRUB.")
+                if result is not None and result.ok:
+                    if source_is_writable:
+                        self._set_status("Tema aplicado correctamente.")
+                        suffix = ""
+                    else:
+                        self._set_status("Tema aplicado desde una copia temporal.")
+                        suffix = (
+                            "\n\nEl tema original se dejó intacto. Usa «Guardar como…» "
+                            "si quieres conservar estos cambios como una copia editable."
+                        )
+                    show_info(
+                        self,
+                        "Tema aplicado",
+                        f"El tema '{name}' se instaló y GRUB se actualizó.\n\n"
+                        f"Reinicia para verlo en el menú de GRUB.{suffix}",
+                    )
                 else:
-                    err = result.error or "Error desconocido"
+                    err = (
+                        result.error if result is not None else apply_error
+                    ) or "Error desconocido"
                     self._set_status(f"Error al aplicar: {err}")
                     show_error(self, "No se pudo aplicar el tema", err + "\n\nRevisa el registro para más detalles.")
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_apply_plymouth(
+        self, theme_name: str, source_dir: Path | None, display_name: str
+    ) -> None:
+        info = detect_system()
+        if not info.has_pkexec:
+            show_error(self, "Falta pkexec", "Instala polkit/pkexec para cambiar Plymouth.")
+            return
+        custom_text = (
+            f"\nSe instalará una copia del tema en /usr/share/plymouth/themes/{theme_name}/."
+            if source_dir is not None
+            else ""
+        )
+        msg = (
+            f"Se seleccionará el tema Plymouth «{display_name}» ({theme_name})"
+            f"{custom_text}\n\n"
+            "Se respaldará /etc/plymouth/plymouthd.conf en "
+            "/var/backups/grub-editor-gui/ y se regenerará el initramfs. "
+            "Los cambios se verán en el siguiente arranque.\n\n¿Continuar?"
+        )
+        if not confirm(self, "Aplicar tema Plymouth", msg, ok_label="Aplicar y regenerar"):
+            return
+
+        self._set_status("Aplicando Plymouth y regenerando initramfs… (se pedirá autorización)")
+
+        def worker():
+            result = None
+            error = None
+            try:
+                result = apply_plymouth_theme(
+                    theme_name,
+                    source_dir,
+                )
+            except Exception as exc:
+                error = str(exc)
+
+            def done():
+                if result is not None and result.ok:
+                    self.plymouth_panel.refresh(selected_name=theme_name)
+                    self._set_status(f"Tema Plymouth aplicado: {theme_name}")
+                    show_info(
+                        self,
+                        "Plymouth actualizado",
+                        f"El tema «{display_name}» quedó seleccionado y se regeneró el initramfs.\n\n"
+                        "Reinicia el equipo para comprobar el splash de arranque.",
+                    )
+                else:
+                    detail = (result.error if result is not None else error) or "Error desconocido"
+                    self._set_status(f"Error al aplicar Plymouth: {detail}")
+                    show_error(self, "No se pudo aplicar Plymouth", detail)
+
             GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True).start()

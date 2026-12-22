@@ -3,7 +3,8 @@
 This module never writes /boot/grub/grub.cfg directly: changes are applied by
 the privileged helper, which stores the desired entry list in
 /etc/grub-editor-gui/entries.json, installs /etc/grub.d/45_grub_editor_gui,
-disables the stock generators (with backups) and runs update-grub.
+disables the stock menu-entry generators (with backups), keeps the GRUB
+header/theme generators active, and runs update-grub.
 """
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ CUSTOM_SCRIPT = Path("/etc/grub.d/45_grub_editor_gui")
 DEFAULT_GRUB = Path("/etc/default/grub")
 GRUB_CFG = Path("/boot/grub/grub.cfg")
 STOCK_GENERATOR_RE = re.compile(r"^\d{2}_[A-Za-z0-9_.-]+$")
+# These emit the GRUB environment, terminal setup, and configured theme.
+# The editor replaces menu-entry generators, but must leave these active.
+BOOTSTRAP_GENERATORS = frozenset({"00_header", "05_debian_theme"})
 
 
 @dataclass

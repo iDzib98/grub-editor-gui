@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Privileged helper for grub-editor-gui.
 
-This script is intended to be executed via pkexec as root. It performs only
-the minimal operations required to install a GRUB theme safely:
+This script is intended to be executed via pkexec as root. It performs
+narrowly-scoped GRUB, Plymouth, and menu-entry operations:
 
 - backup /etc/default/grub
+- back up and remove the Cutefish GRUB_THEME drop-in when it overrides the theme
 - backup existing theme dir (if any)
 - copy theme files into /boot/grub/themes/<name>
 - set GRUB_THEME in /etc/default/grub
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -29,6 +31,11 @@ from pathlib import Path
 # or src directory containing the package.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from grub_editor_gui.core import grub_entries  # noqa: E402
+
+DEFAULT_GRUB_D = Path("/etc/default/grub.d")
+CUTEFISH_THEME_DROPIN = "cutefish-plymouth-theme.cfg"
+PLYMOUTH_THEMES_DIR = Path("/usr/share/plymouth/themes")
+PLYMOUTH_CONFIG = Path("/etc/plymouth/plymouthd.conf")
 
 
 def _log(msg: str) -> None:
@@ -79,14 +86,79 @@ def _set_grub_theme(default_grub: Path, theme_txt_path: str) -> None:
     default_grub.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _sets_cutefish_theme(content: str) -> bool:
+    assignment = re.compile(r"^\s*(?:export\s+)?GRUB_THEME\s*=\s*(.*?)\s*$")
+    for line in content.splitlines():
+        match = assignment.match(line)
+        if not match:
+            continue
+        try:
+            words = shlex.split(match.group(1), comments=True, posix=True)
+        except ValueError:
+            continue
+        if not words:
+            continue
+        theme_path = Path(words[0])
+        parts = {part.casefold() for part in theme_path.parts}
+        if theme_path.name.casefold() == "theme.txt" and "cutefish" in parts:
+            return True
+    return False
+
+
+def _backup_and_remove_cutefish_dropin(
+    grub_defaults_dir: Path, backup_dir: Path
+) -> str | None:
+    """Remove only the known Cutefish drop-in when it selects Cutefish's theme."""
+    dropin = grub_defaults_dir / CUTEFISH_THEME_DROPIN
+    if not dropin.is_file():
+        return None
+    content = dropin.read_text(encoding="utf-8", errors="replace")
+    if not _sets_cutefish_theme(content):
+        _log(f"  - Se conserva {dropin}: no asigna el tema de Cutefish.")
+        return None
+
+    backup = _backup_file(dropin, backup_dir)
+    try:
+        dropin.unlink()
+    except OSError as exc:
+        raise RuntimeError(
+            f"No se pudo retirar {dropin}; se conservó su backup en {backup}: {exc}"
+        ) from exc
+    _log(f"  - Drop-in de Cutefish retirado: {dropin}")
+    _log(f"  - Backup del drop-in: {backup}")
+    return backup
+
+
 def _detect_update_cmd() -> list[str]:
-    for name in ("/usr/sbin/update-grub", "/usr/bin/update-grub", "/sbin/update-grub", "update-grub"):
+    for name in (
+        "/usr/local/sbin/update-grub",
+        "/usr/sbin/update-grub",
+        "/usr/bin/update-grub",
+        "/sbin/update-grub",
+        "update-grub",
+        "/usr/local/sbin/update-grub2",
+        "/usr/sbin/update-grub2",
+        "/usr/bin/update-grub2",
+        "/sbin/update-grub2",
+        "update-grub2",
+    ):
         p = shutil.which(name) if not os.path.isabs(name) else (name if os.path.exists(name) else None)
-        if p:
+        if p and os.access(p, os.X_OK):
             return [p]
-    for name in ("/usr/sbin/grub-mkconfig", "/usr/bin/grub-mkconfig", "/sbin/grub-mkconfig", "grub-mkconfig"):
+    for name in (
+        "/usr/local/sbin/grub-mkconfig",
+        "/usr/sbin/grub-mkconfig",
+        "/usr/bin/grub-mkconfig",
+        "/sbin/grub-mkconfig",
+        "grub-mkconfig",
+        "/usr/local/sbin/grub2-mkconfig",
+        "/usr/sbin/grub2-mkconfig",
+        "/usr/bin/grub2-mkconfig",
+        "/sbin/grub2-mkconfig",
+        "grub2-mkconfig",
+    ):
         p = shutil.which(name) if not os.path.isabs(name) else (name if os.path.exists(name) else None)
-        if p:
+        if p and os.access(p, os.X_OK):
             return [p, "-o", "/boot/grub/grub.cfg"]
     raise RuntimeError("No se encontró update-grub ni grub-mkconfig.")
 
@@ -138,6 +210,7 @@ def apply(job: dict) -> int:
     _log(f"[3/5] Actualizando {default_grub} (GRUB_THEME)")
     _set_grub_theme(default_grub, str(target_theme_txt))
     _log(f"  - GRUB_THEME=\"{target_theme_txt}\"")
+    _backup_and_remove_cutefish_dropin(DEFAULT_GRUB_D, backup_dir)
 
     if run_update:
         _log("[4/5] Regenerando configuración de GRUB")
@@ -255,7 +328,9 @@ def apply_entries(job: dict) -> int:
     custom_script.write_text(grub_entries.build_generator_script(entries), encoding="utf-8")
     os.chmod(custom_script, 0o755)
 
-    # Disable stock generators (remember modes for one-click restore).
+    # Keep the header/theme generators enabled: they initialize gfxterm and
+    # load GRUB_THEME. Disable only stock menu-entry generators to avoid
+    # duplicates while retaining the edited list.
     # Preserve modes recorded by earlier applies so repeated edits never lose
     # the original permissions needed for restoration.
     disabled: dict[str, int] = {}
@@ -272,6 +347,12 @@ def apply_entries(job: dict) -> int:
             if not grub_entries.STOCK_GENERATOR_RE.match(p.name):
                 continue
             if p == custom_script:
+                continue
+            if p.name in grub_entries.BOOTSTRAP_GENERATORS:
+                original_mode = disabled.pop(p.name, None)
+                if original_mode is not None and p.exists():
+                    os.chmod(p, int(original_mode))
+                _log(f"  - Se conserva activo el generador base {p.name}")
                 continue
             mode = stat.S_IMODE(p.stat().st_mode)
             if mode & 0o111:
@@ -334,6 +415,113 @@ def restore_generators(job: dict) -> int:
     return 0
 
 
+def _detect_plymouth_set_default_theme() -> str:
+    for candidate in (
+        "/usr/local/sbin/plymouth-set-default-theme",
+        "/usr/sbin/plymouth-set-default-theme",
+        "/usr/bin/plymouth-set-default-theme",
+        "/sbin/plymouth-set-default-theme",
+        "plymouth-set-default-theme",
+    ):
+        path = shutil.which(candidate) if not os.path.isabs(candidate) else (
+            candidate if os.path.isfile(candidate) else None
+        )
+        if path and os.access(path, os.X_OK):
+            return path
+    raise RuntimeError("No se encontró plymouth-set-default-theme.")
+
+
+def apply_plymouth(job: dict) -> int:
+    """Select an installed Plymouth theme and rebuild initramfs."""
+    theme_name = str(job.get("theme_name", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", theme_name):
+        raise ValueError(f"Nombre de tema Plymouth inválido: {theme_name!r}")
+
+    themes_dir = Path(job.get("themes_dir", str(PLYMOUTH_THEMES_DIR)))
+    config_file = Path(job.get("plymouth_config", str(PLYMOUTH_CONFIG)))
+    backup_dir = Path(job.get("backup_dir", "/var/backups/grub-editor-gui"))
+    source_value = job.get("source_dir")
+    target_dir = themes_dir / theme_name
+    staged_dir: Path | None = None
+    setter = _detect_plymouth_set_default_theme()
+
+    if source_value:
+        if not theme_name.startswith("grub-editor-"):
+            raise ValueError("Las copias personalizadas deben usar el prefijo 'grub-editor-'.")
+        source_dir = Path(source_value).resolve()
+        if not source_dir.is_dir() or not (source_dir / f"{theme_name}.plymouth").is_file():
+            raise FileNotFoundError(
+                f"No se encontró {theme_name}.plymouth en {source_dir}"
+            )
+        if not (source_dir / f"{theme_name}.script").is_file():
+            raise FileNotFoundError(f"No se encontró {theme_name}.script en {source_dir}")
+        if target_dir.is_symlink():
+            raise RuntimeError(f"Se rechaza instalar sobre un enlace simbólico: {target_dir}")
+        if target_dir.exists() and not target_dir.is_dir():
+            raise RuntimeError(f"El destino del tema no es un directorio: {target_dir}")
+        if target_dir.is_dir():
+            is_ours = any(
+                "Description=Tema creado con GRUB Theme Editor"
+                in descriptor.read_text(encoding="utf-8", errors="replace")
+                for descriptor in target_dir.glob("*.plymouth")
+            )
+            if not is_ours:
+                raise RuntimeError(
+                    f"Se rechazó reemplazar un tema Plymouth ajeno a la aplicación: {target_dir}"
+                )
+    elif not target_dir.is_dir():
+        raise FileNotFoundError(f"No está instalado el tema Plymouth: {theme_name}")
+
+    _log("[1/3] Respaldando la configuración actual de Plymouth")
+    if config_file.is_file():
+        backup = _backup_file(config_file, backup_dir)
+        _log(f"  - Backup de {config_file}: {backup}")
+    else:
+        _log(f"  - Aviso: no existe {config_file}; Plymouth elegirá el tema por defecto.")
+
+    if source_value:
+        if target_dir.exists():
+            backup = _backup_dir(target_dir, backup_dir)
+            _log(f"  - Backup del tema existente: {backup}")
+        themes_dir.mkdir(parents=True, exist_ok=True)
+        staged_dir = themes_dir / f".{theme_name}.tmp-install"
+        if staged_dir.exists():
+            shutil.rmtree(staged_dir)
+        shutil.copytree(source_dir, staged_dir)
+        # Descriptors store absolute asset/script paths. Repoint these paths
+        # into the installed copy so the active theme does not depend on the
+        # user's home directory remaining available during boot.
+        for descriptor in staged_dir.glob("*.plymouth"):
+            content = descriptor.read_text(encoding="utf-8", errors="replace")
+            content = content.replace(str(source_dir), str(target_dir))
+            descriptor.write_text(content, encoding="utf-8")
+        if target_dir.exists():
+            if target_dir.is_dir():
+                shutil.rmtree(target_dir)
+            else:
+                target_dir.unlink()
+        staged_dir.replace(target_dir)
+        _log(f"  - Tema personalizado instalado en {target_dir}")
+    cmd = [setter, theme_name, "--rebuild-initrd"]
+    _log("[2/3] Aplicando el tema y regenerando initramfs")
+    _log(f"  - Ejecutando: {' '.join(cmd)}")
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    if proc.stdout:
+        for line in proc.stdout.rstrip().splitlines():
+            _log(f"    {line}")
+    if proc.stderr:
+        for line in proc.stderr.rstrip().splitlines():
+            _log(f"    [err] {line}")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"plymouth-set-default-theme falló con código {proc.returncode}; "
+            f"el backup de la configuración está en {backup_dir}."
+        )
+    _log("[3/3] Tema Plymouth aplicado correctamente.")
+    _log(f"Tema activo: {theme_name}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print("Uso: privileged_helper.py <job.json>", file=sys.stderr)
@@ -350,6 +538,8 @@ def main(argv: list[str]) -> int:
             return restore_generators(job)
         if action == "read_grub_cfg":
             return read_grub_cfg(job)
+        if action == "apply_plymouth":
+            return apply_plymouth(job)
         raise ValueError(f"Acción desconocida: {action!r}")
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)

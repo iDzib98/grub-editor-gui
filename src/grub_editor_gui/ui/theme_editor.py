@@ -591,7 +591,8 @@ class ThemeEditor(Gtk.Box):
         self._detail_fields: dict[str, object] = {}
 
         self.notebook = Gtk.Notebook()
-        self.notebook.connect("switch-page", self._on_tab_switched)
+        self._internal_switch_handler = 0
+        self._last_active_page = 0
         self.pack_start(self.notebook, True, True, 0)
 
         # Visual tab
@@ -688,7 +689,9 @@ class ThemeEditor(Gtk.Box):
         self._preview_res_combo = Gtk.ComboBoxText()
         for r in ["1920x1080", "1366x768", "1280x720", "1024x768", "800x600"]:
             self._preview_res_combo.append_text(r)
-        self._preview_res_combo.set_active(0)
+        # Match PreviewPanel's QEMU default so side-by-side comparisons begin
+        # at the same GRUB resolution.
+        self._preview_res_combo.set_active(3)
         self._preview_res_combo.connect("changed", self._on_preview_res_changed)
         preview_header.pack_start(self._preview_res_combo, False, False, 0)
 
@@ -700,8 +703,17 @@ class ThemeEditor(Gtk.Box):
         self._preview_mode_combo.connect("changed", self._on_preview_mode_changed)
         preview_header.pack_start(self._preview_mode_combo, False, False, 0)
 
+        self._preview_guides_toggle = Gtk.CheckButton(label="Guías de edición")
+        self._preview_guides_toggle.set_tooltip_text(
+            "Mostrar límites y nombres de los componentes sobre la vista previa"
+        )
+        self._preview_guides_toggle.set_active(False)
+        self._preview_guides_toggle.connect("toggled", self._on_preview_guides_toggled)
+        preview_header.pack_start(self._preview_guides_toggle, False, False, 4)
+
         from .preview_canvas import PreviewCanvas
         self.preview_canvas = PreviewCanvas()
+        self.preview_canvas.set_show_guides(self._preview_guides_toggle.get_active())
         self.preview_box.pack_start(self.preview_canvas, True, True, 0)
         self._preview_window = None
         self._preview_mode = "Abajo"
@@ -725,7 +737,26 @@ class ThemeEditor(Gtk.Box):
         text_box.pack_start(hint, False, False, 0)
         self.notebook.append_page(text_box, Gtk.Label(label="Texto (theme.txt)"))
 
+        self._last_active_page = self.notebook.get_current_page()
+        self._internal_switch_handler = self.notebook.connect(
+            "switch-page", self._on_tab_switched
+        )
         self.show_all()
+
+    def take_editor_pages(self):
+        """Detach visual and text pages so the host can place them side-by-side."""
+        visual_page = self.notebook.get_nth_page(0)
+        text_page = self.notebook.get_nth_page(1)
+        if visual_page is None or text_page is None:
+            raise RuntimeError("No se pudieron obtener las páginas del editor")
+        if self._internal_switch_handler:
+            self.notebook.disconnect(self._internal_switch_handler)
+            self._internal_switch_handler = 0
+        self.notebook.remove_page(1)
+        self.notebook.remove_page(0)
+        self.remove(self.notebook)
+        self._last_active_page = 0
+        return visual_page, text_page
 
     # ---------- Globals ----------
     def _build_globals(self, parent: Gtk.Box) -> None:
@@ -857,13 +888,14 @@ class ThemeEditor(Gtk.Box):
     def _on_tab_switched(self, _notebook, _page, page_num):
         if self._loading or not hasattr(self, "buffer"):
             return
-        current = self.notebook.get_current_page()
+        previous_page = self._last_active_page
         # Leaving Visual -> apply visual changes to text.
-        if current == 0 and page_num != 0:
+        if previous_page == 0 and page_num != 0:
             self.apply_visual_to_text()
         # Entering Visual -> refresh from text.
         if page_num == 0:
             self.refresh_visual_from_text()
+        self._last_active_page = page_num
 
     def _on_preview_res_changed(self, combo):
         text = combo.get_active_text() or "1920x1080"
@@ -1291,6 +1323,10 @@ class ThemeEditor(Gtk.Box):
     def _on_preview_mode_changed(self, combo):
         mode = combo.get_active_text() or "Abajo"
         self._set_preview_mode(mode)
+
+    def _on_preview_guides_toggled(self, toggle):
+        if hasattr(self, "preview_canvas"):
+            self.preview_canvas.set_show_guides(toggle.get_active())
 
     def _detach_preview(self):
         parent = self.preview_box.get_parent()

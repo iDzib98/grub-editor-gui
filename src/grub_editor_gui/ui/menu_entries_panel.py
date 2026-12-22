@@ -218,9 +218,13 @@ class MenuEntriesPanel(Gtk.Box):
 
     def entry_dicts(self) -> list[dict[str, str]]:
         return [
-            {"title": e.title, "class": e.primary_class, "id": e.entry_id}
-            for e, _ in grub_entries.flatten_entries(self.entries)
-            if e.type == "menuentry"
+            {
+                "title": e.title,
+                "class": e.primary_class or (e.children[0].primary_class if e.children else ""),
+                "id": e.entry_id,
+                "type": e.type,
+            }
+            for e in self.entries
         ]
 
     def _on_selected(self, _sel) -> None:
@@ -355,8 +359,10 @@ class MenuEntriesPanel(Gtk.Box):
         self._save_body()
         msg = (
             "Esto guardará la lista de sistemas editada y generará\n"
-            "/etc/grub.d/45_grub_editor_gui, desactivando los generadores\n"
-            "originales de /etc/grub.d (con backups automáticos) y ejecutando\n"
+            "/etc/grub.d/45_grub_editor_gui. Para evitar entradas duplicadas,\n"
+            "desactivará los generadores originales de entradas (con backups),\n"
+            "pero conservará activos 00_header y 05_debian_theme para mantener\n"
+            "la configuración gráfica y el tema de GRUB. Después ejecutará\n"
             "update-grub.\n\n"
             "Podrás volver atrás con «Restaurar generadores».\n\n¿Continuar?"
         )

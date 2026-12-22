@@ -4,6 +4,15 @@ import os
 import shutil
 from dataclasses import dataclass
 
+ADMIN_COMMAND_DIRS = (
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/sbin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+)
+
 
 @dataclass(frozen=True)
 class SystemInfo:
@@ -22,14 +31,26 @@ def which(name: str) -> str | None:
     return shutil.which(name)
 
 
+def _which_grub_command(name: str) -> str | None:
+    """Find GRUB administration commands even when sbin is absent from PATH."""
+    found = which(name)
+    if found:
+        return found
+    for directory in ADMIN_COMMAND_DIRS:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def detect_update_grub() -> list[str] | None:
     # Prefer update-grub wrapper when present (Debian/Ubuntu family).
     for name in ("update-grub", "update-grub2"):
-        path = which(name)
+        path = _which_grub_command(name)
         if path:
             return [path]
     # Fallback to grub-mkconfig with common output path.
-    mkconfig = which("grub-mkconfig") or which("grub2-mkconfig")
+    mkconfig = _which_grub_command("grub-mkconfig") or _which_grub_command("grub2-mkconfig")
     if mkconfig:
         output = "/boot/grub/grub.cfg"
         return [mkconfig, "-o", output]
@@ -38,7 +59,7 @@ def detect_update_grub() -> list[str] | None:
 
 def detect_grub_mkconfig() -> list[str] | None:
     for name in ("grub-mkconfig", "grub2-mkconfig"):
-        path = which(name)
+        path = _which_grub_command(name)
         if path:
             return [path]
     return None

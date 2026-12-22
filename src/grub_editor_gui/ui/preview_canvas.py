@@ -14,6 +14,7 @@ from gi.repository import Gtk, Gdk, GdkPixbuf, Pango, PangoCairo  # noqa: E402
 from ..core import theme_model
 from ..core.fonts import apply_font
 from ..core.layout import resolve_rect, Rect
+from ..core.pf2_font import find_font
 from ..core.pixmap_style import draw_style, resolve_style
 
 
@@ -99,6 +100,7 @@ class PreviewCanvas(Gtk.DrawingArea):
         self.theme_dir: Path | None = None
         self.text: str = ""
         self.selected_abs_index: int | None = None
+        self.show_guides = False
         self.entries: list[dict[str, str]] = list(DEFAULT_MENU_ENTRIES)
         self.selected_entry_index: int = 0
         self.ref_w = 1920
@@ -113,6 +115,10 @@ class PreviewCanvas(Gtk.DrawingArea):
 
     def set_selected(self, abs_index: int | None) -> None:
         self.selected_abs_index = abs_index
+        self.queue_draw()
+
+    def set_show_guides(self, show: bool) -> None:
+        self.show_guides = bool(show)
         self.queue_draw()
 
     def set_entries(self, entries: list[dict[str, str]] | None) -> None:
@@ -169,23 +175,25 @@ class PreviewCanvas(Gtk.DrawingArea):
             selected = (self.selected_abs_index == ref.abs_index)
             rect = resolve_rect(props, self.ref_w, self.ref_h)
             if not visible:
-                if selected:
+                if selected and self.show_guides:
                     self._draw_hidden_selection(cr, ref, rect)
                 continue
             self._draw_component(cr, ref, props, rect, selected)
 
-        cr.set_source_rgba(1, 1, 1, 0.25)
-        cr.set_line_width(2)
-        cr.rectangle(0, 0, self.ref_w, self.ref_h)
-        cr.stroke()
+        if self.show_guides:
+            cr.set_source_rgba(1, 1, 1, 0.25)
+            cr.set_line_width(2)
+            cr.rectangle(0, 0, self.ref_w, self.ref_h)
+            cr.stroke()
 
         cr.restore()
 
-        cr.set_source_rgba(1, 1, 1, 0.7)
-        cr.select_font_face("Sans", 0, 0)
-        cr.set_font_size(11)
-        cr.move_to(6, H - 6)
-        cr.show_text(f"Vista previa aprox. {self.ref_w}x{self.ref_h}")
+        if self.show_guides:
+            cr.set_source_rgba(1, 1, 1, 0.7)
+            cr.select_font_face("Sans", 0, 0)
+            cr.set_font_size(11)
+            cr.move_to(6, H - 6)
+            cr.show_text(f"Vista previa aprox. {self.ref_w}x{self.ref_h}")
         return False
 
     def _draw_hidden_selection(self, cr, ref, rect: Rect) -> None:
@@ -223,7 +231,7 @@ class PreviewCanvas(Gtk.DrawingArea):
         else:
             self._draw_generic(cr, kind, rect)
 
-        if selected:
+        if selected and self.show_guides:
             cr.save()
             cr.set_source_rgba(1.0, 0.85, 0.2, 0.9)
             cr.set_line_width(3)
@@ -231,7 +239,7 @@ class PreviewCanvas(Gtk.DrawingArea):
             cr.stroke()
             self._draw_selection_tag(cr, ref.label, rect)
             cr.restore()
-        else:
+        elif self.show_guides:
             cr.save()
             cr.set_source_rgba(1, 1, 1, 0.10)
             cr.set_line_width(1)
@@ -257,6 +265,30 @@ class PreviewCanvas(Gtk.DrawingArea):
         cr.save()
         cr.rectangle(x, y, w, h)
         cr.clip()
+        pf2 = find_font(self.theme_dir, grub_font)
+        if pf2 is not None:
+            lines = text.splitlines() or [""]
+            line_height = max(1, pf2.line_height)
+            if len(lines) == 1:
+                # gui_list.c centers text using ascent+descent (leading is
+                # only used between baselines).
+                baseline = y + max(0, (h - pf2.ascent - pf2.descent) / 2) + pf2.ascent
+            else:
+                block_height = line_height * len(lines)
+                baseline = y + max(0, (h - block_height) / 2) + pf2.ascent
+            for line in lines:
+                line_width = pf2.text_width(line)
+                if align == "center":
+                    tx = x + max(0, (w - line_width) / 2)
+                elif align == "right":
+                    tx = x + max(0, w - line_width)
+                else:
+                    tx = x
+                pf2.draw_text(cr, line, tx, baseline, color)
+                baseline += line_height
+            cr.restore()
+            return
+
         layout = PangoCairo.create_layout(cr)
         layout.set_text(text, -1)
         apply_font(layout, grub_font, self.theme_dir, default_px)
@@ -362,33 +394,91 @@ class PreviewCanvas(Gtk.DrawingArea):
         show_scrollbar = _as_bool(props.get("scrollbar"), False)
         sb_w = _as_int(props.get("scrollbar_width"), 16) if show_scrollbar else 0
 
-        content_x = rect.x + padding
-        content_y = rect.y + padding
-        content_w = max(0, rect.w - 2 * padding - sb_w)
-        content_h = max(0, rect.h - 2 * padding)
-        line_h = max(12, item_h + spacing)
-
         entries = self.entries
-        visible_count = max(1, content_h // max(1, line_h))
         sel_style = resolve_style(self.theme_dir, props.get("selected_item_pixmap_style"))
         item_style = resolve_style(self.theme_dir, props.get("item_pixmap_style"))
 
+        menu_left = menu_style.left_pad
+        menu_top = menu_style.top_pad
+        menu_right = menu_style.right_pad
+        menu_bottom = menu_style.bottom_pad
+        inner_x = rect.x + menu_left
+        inner_y = rect.y + menu_top
+        inner_w = max(0, rect.w - menu_left - menu_right)
+        inner_h = max(0, rect.h - menu_top - menu_bottom)
+
+        # GRUB's default scrollbar slice is "east": it occupies the menu's
+        # right border. Only explicit scrollbar_left_pad reduces the text
+        # viewport; do not draw a synthetic second rail over the theme art.
+        frame_style = resolve_style(self.theme_dir, props.get("scrollbar_frame"))
+        thumb_style = resolve_style(self.theme_dir, props.get("scrollbar_thumb"))
+        # GRUB can use an empty/transparent frame box: in that case the menu's
+        # own east border is the track and only the thumb image is painted.
+        scrollbar_left_pad = _as_int(props.get("scrollbar_left_pad"), 2)
+        scrollbar_top_pad = _as_int(props.get("scrollbar_top_pad"), 0)
+        scrollbar_bottom_pad = _as_int(props.get("scrollbar_bottom_pad"), 0)
+        overlay_thumb = _as_bool(props.get("scrollbar_thumb_overlay"), False)
+        min_scrollbar_width = frame_style.left_pad + frame_style.right_pad
+        min_scrollbar_height = (
+            frame_style.top_pad + frame_style.bottom_pad
+            + scrollbar_top_pad + scrollbar_bottom_pad + menu_top + menu_bottom
+        )
+        if not overlay_thumb:
+            min_scrollbar_width += thumb_style.left_pad + thumb_style.right_pad
+            min_scrollbar_height += thumb_style.top_pad + thumb_style.bottom_pad
+        has_scrollbar = (
+            show_scrollbar and thumb_style.found
+            and min_scrollbar_width <= sb_w
+            and min_scrollbar_height <= rect.h
+        )
+        content_x = inner_x + padding
+        content_y = inner_y + padding
+        content_w = max(0, inner_w - 2 * padding)
+        content_h = max(0, inner_h - 2 * padding)
+        if has_scrollbar and (props.get("scrollbar_slice") or "east") == "center":
+            content_w = max(0, content_w - sb_w - scrollbar_left_pad - _as_int(props.get("scrollbar_right_pad"), 0))
+        elif has_scrollbar and (props.get("scrollbar_slice") or "east") == "west":
+            content_x += _as_int(props.get("scrollbar_right_pad"), 0)
+            content_w = max(0, content_w - _as_int(props.get("scrollbar_right_pad"), 0))
+        elif has_scrollbar and (props.get("scrollbar_slice") or "east") == "east":
+            content_w = max(0, content_w - scrollbar_left_pad)
+
+        max_top_pad = max(item_style.top_pad, sel_style.top_pad)
+        max_bottom_pad = max(item_style.bottom_pad, sel_style.bottom_pad)
+        row_step = item_h + spacing
+        if row_step <= 0:
+            visible_count = 1
+        else:
+            available = (
+                rect.h + spacing - 2 * padding - max_top_pad - max_bottom_pad
+                - menu_top - menu_bottom
+            )
+            visible_count = max(1, available // row_step)
+
+        item_left_pad = item_style.left_pad
+        item_right_pad = item_style.right_pad
+        selected_left_pad = sel_style.left_pad
+        selected_right_pad = sel_style.right_pad
+        max_left_pad = max(item_left_pad, selected_left_pad)
         cr.save()
         cr.rectangle(content_x, content_y, content_w, content_h)
         cr.clip()
-        for i, entry in enumerate(entries):
-            y = content_y + i * line_h
-            if y > content_y + content_h:
-                break
+        for i, entry in enumerate(entries[:visible_count]):
+            item_top = content_y + i * row_step
             is_sel = (i == self.selected_entry_index)
+            row_style = sel_style if is_sel else item_style
+            own_top = row_style.top_pad
+            own_bottom = row_style.bottom_pad
+            row_y = item_top + max_top_pad - own_top
+            row_h = item_h + own_top + own_bottom
             if is_sel:
                 draw_style(
                     cr,
                     sel_style,
                     content_x,
-                    y,
+                    row_y,
                     content_w,
-                    min(item_h, content_y + content_h - y),
+                    row_h,
                     fill_color=(sel_color[0], sel_color[1], sel_color[2], 0.18),
                     border_color=(sel_color[0], sel_color[1], sel_color[2], 0.5),
                     radius=5,
@@ -398,68 +488,117 @@ class PreviewCanvas(Gtk.DrawingArea):
                     cr,
                     item_style,
                     content_x,
-                    y,
+                    row_y,
                     content_w,
-                    min(item_h, content_y + content_h - y),
+                    row_h,
                     fill_color=(0, 0, 0, 0),
                     border_color=(0, 0, 0, 0),
                     radius=5,
                 )
 
-            ih = min(item_h, max(1, content_y + content_h - y))
-            tx = content_x + padding
+            ih = item_h
+            tx = content_x + max_left_pad + icon_w + icon_space
             if icon_w > 0 and icon_h > 0:
-                ix = tx
-                iy = y + max(0, (ih - icon_h) / 2)
+                ix = content_x + max_left_pad
+                iy = item_top + own_top + max(0, (ih - icon_h) / 2)
                 self._draw_icon(cr, entry, ix, iy, icon_w, icon_h)
-                tx += icon_w + icon_space
+                tx = ix + icon_w + icon_space
+            right_pad = selected_right_pad if is_sel else item_right_pad
+            text_w = max(
+                0,
+                content_w - max_left_pad - icon_w - icon_space - right_pad,
+            )
+            font_name = props.get("item_font")
+            if is_sel and props.get("selected_item_font") not in (None, "", "inherit"):
+                font_name = props.get("selected_item_font")
             self._draw_text(
                 cr,
                 entry.get("title", ""),
                 tx,
-                y,
-                max(0, content_x + content_w - tx - padding),
+                item_top + own_top,
+                text_w,
                 ih,
                 sel_color if is_sel else item_color,
-                props.get("item_font"),
+                font_name,
                 "left",
                 default_px=16,
             )
         cr.restore()
 
-        if show_scrollbar and sb_w > 0:
-            self._draw_scrollbar(cr, props, rect, content_y, content_h, visible_count, len(entries), sb_w)
+        if has_scrollbar and sb_w > 0 and len(entries) > visible_count:
+            self._draw_scrollbar(
+                cr, props, rect, inner_y, inner_h, visible_count, len(entries),
+                sb_w, menu_left, menu_right,
+                _as_int(props.get("scrollbar_right_pad"), 0),
+                scrollbar_top_pad, scrollbar_bottom_pad,
+                frame_style, thumb_style,
+            )
 
-    def _draw_scrollbar(self, cr, props, rect: Rect, top: float, height: float, visible: int, total: int, sb_w: int):
-        sx = rect.x + rect.w - sb_w - 2
-        sy = top
-        sh = height
-        frame_style = resolve_style(self.theme_dir, props.get("scrollbar_frame"))
+    def _draw_scrollbar(
+        self, cr, props, rect: Rect, top: float, height: float, visible: int,
+        total: int, sb_w: int, menu_left: int, menu_right: int,
+        right_pad: int, top_pad: int, bottom_pad: int,
+        frame_style, thumb_style,
+    ):
+        slice_mode = props.get("scrollbar_slice") or "east"
+        overlay_thumb = _as_bool(props.get("scrollbar_thumb_overlay"), False)
+        if slice_mode == "west":
+            sx = rect.x + max(0, menu_left - sb_w)
+            viewport_x, viewport_w = rect.x, menu_left
+        elif slice_mode == "center":
+            sx = rect.x + rect.w - menu_right - sb_w - right_pad
+            viewport_x, viewport_w = sx, sb_w
+        else:
+            sx = rect.x + rect.w - menu_right
+            viewport_x, viewport_w = sx, menu_right
+        sy = top + top_pad
+        sh = max(0, height - top_pad - bottom_pad)
+        cr.save()
+        cr.rectangle(viewport_x, sy, max(0, viewport_w), sh)
+        cr.clip()
+        # An absent scrollbar_frame is GRUB's transparent frame box, not a
+        # reason to hide the thumb and not a cue to synthesize another track.
         if frame_style.found:
             draw_style(cr, frame_style, sx, sy, sb_w, sh, fill_color=(0, 0, 0, 0.3), border_color=(1, 1, 1, 0.2), radius=4)
-        else:
-            cr.set_source_rgba(0, 0, 0, 0.35)
-            cr.rectangle(sx, sy, sb_w, sh)
-            cr.fill()
-            cr.set_source_rgba(1, 1, 1, 0.2)
-            cr.rectangle(sx, sy, sb_w, sh)
-            cr.stroke()
 
-        thumb_ratio = min(1.0, visible / max(1, total))
-        thumb_h = max(18, sh * thumb_ratio)
-        thumb_y = sy + min(sh - thumb_h, self.selected_entry_index * (sh - thumb_h) / max(1, total - visible))
-        thumb_style = resolve_style(self.theme_dir, props.get("scrollbar_thumb"))
+        thumb_pad = thumb_style.top_pad + thumb_style.bottom_pad
+        track_len = max(0, sh - (frame_style.top_pad + frame_style.bottom_pad))
+        track_top = frame_style.top_pad
+        if overlay_thumb:
+            track_len += thumb_pad
+            track_top -= thumb_style.top_pad
+        thumb_h = max(1, int(track_len * visible / max(1, total)) + 1)
+        first_shown = max(0, self.selected_entry_index - visible + 1)
+        if thumb_h < thumb_pad:
+            thumb_h = thumb_pad
+            if first_shown == 0 or total <= visible or track_len <= thumb_pad:
+                thumb_offset = 0
+            else:
+                thumb_offset = int(
+                    (track_len - thumb_pad) * first_shown / (total - visible)
+                )
+        else:
+            thumb_offset = int(track_len * first_shown / max(1, total))
+        thumb_y = sy + track_top + thumb_offset
+        thumb_x = sx + frame_style.left_pad
+        thumb_w = max(1, sb_w - frame_style.left_pad - frame_style.right_pad)
+        if not overlay_thumb:
+            thumb_x += thumb_style.left_pad
+            thumb_w = max(1, thumb_w - thumb_style.left_pad - thumb_style.right_pad)
+        else:
+            thumb_x -= thumb_style.left_pad
         draw_style(
             cr,
             thumb_style,
-            sx,
+            thumb_x,
             thumb_y,
-            sb_w,
+            thumb_w,
             thumb_h,
-            fill_color=(0.65, 0.65, 0.65, 0.85),
-            border_color=(1, 1, 1, 0.4),
+            fill_color=(0, 0, 0, 0),
+            border_color=(0, 0, 0, 0),
             radius=4,
         )
+        cr.restore()
 
     def _draw_progress_bar(self, cr, props, rect: Rect):
         text_color = _parse_color(props.get("text_color"), (1, 1, 1, 1))

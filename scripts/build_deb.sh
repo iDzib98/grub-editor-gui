@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="grub-editor-gui"
-VERSION="0.1.0"
+VERSION="0.2.0"
 ARCH="all"
 BUILD_DIR="$ROOT/build/deb"
 STAGE="$BUILD_DIR/${PKG_NAME}_${VERSION}_${ARCH}"
@@ -28,10 +28,9 @@ Maintainer: grub-editor-gui contributors <noreply@example.com>
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-3.0, grub-common
 Recommends: qemu-system-x86, mtools, xorriso, librsvg2-common, librsvg2-bin, pkexec | policykit-1
 Suggests: grub2-theme-preview, imagemagick
-Description: Editor gráfico de temas GRUB2 con vista previa real
- grub-editor-gui es un editor GTK para temas GRUB2.
- Permite abrir/crear temas, editar theme.txt, previsualizar con
- grub2-theme-preview (QEMU) y aplicar el tema al sistema con backups.
+Description: Editor gráfico de temas GRUB2, entradas y Plymouth
+ grub-editor-gui es un editor GTK para temas GRUB2, entradas GRUB y Plymouth.
+ Incluye previsualización, backups y aplicación segura mediante Polkit.
 EOF
 
 # Launcher
@@ -54,6 +53,7 @@ install -m 644 "$ROOT/data/grub-editor-gui.desktop" "$STAGE/usr/share/applicatio
 # Docs
 install -m 644 "$ROOT/README.md" "$STAGE/usr/share/doc/$PKG_NAME/README.md"
 install -m 644 "$ROOT/PLAN.md" "$STAGE/usr/share/doc/$PKG_NAME/PLAN.md"
+install -m 644 "$ROOT/CHANGELOG.md" "$STAGE/usr/share/doc/$PKG_NAME/CHANGELOG.md"
 
 cat > "$STAGE/usr/share/doc/$PKG_NAME/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/

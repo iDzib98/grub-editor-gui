@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -130,6 +131,45 @@ def apply_theme(
 ) -> ApplyResult:
     job = build_apply_job(source_dir, theme_name, run_update_grub=run_update_grub)
     return run_privileged_job(job, on_line=on_line)
+
+
+def apply_plymouth_theme(
+    theme_name: str,
+    source_dir: str | Path | None = None,
+    *,
+    on_line: Callable[[str], None] | None = None,
+) -> ApplyResult:
+    job = {
+        "action": "apply_plymouth",
+        "theme_name": theme_name,
+    }
+    if source_dir is not None:
+        job["source_dir"] = str(Path(source_dir).resolve())
+    return run_privileged_job(job, on_line=on_line)
+
+
+def stage_theme_source(
+    source_dir: str | Path, theme_text: str
+) -> tuple[tempfile.TemporaryDirectory, Path]:
+    """Create a disposable writable copy containing the editor's current text.
+
+    The caller owns the TemporaryDirectory and must clean it up after the
+    privileged helper has finished reading the staged theme.
+    """
+    source = Path(source_dir).resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"El directorio del tema no existe: {source}")
+
+    temporary = tempfile.TemporaryDirectory(prefix="grub-editor-apply-")
+    staged = Path(temporary.name) / source.name
+    try:
+        shutil.copytree(source, staged)
+        normalized = theme_text if theme_text.endswith("\n") else theme_text + "\n"
+        (staged / "theme.txt").write_text(normalized, encoding="utf-8")
+    except Exception:
+        temporary.cleanup()
+        raise
+    return temporary, staged
 
 
 def read_grub_cfg(on_line: Callable[[str], None] | None = None) -> tuple[str | None, str | None]:
